@@ -6,6 +6,9 @@ import clsx from 'clsx'
 import { api } from '../lib/api'
 import { listenConfirm, readbackOn, speak } from '../lib/speech'
 import { Panel, Status, Triage, useFetch, useToast } from '../components/ui'
+import { useRecorder } from '../components/Mic'
+import { voiceLock } from '../lib/audio'
+import { useAuth } from '../components/Auth'
 
 type Msg = { role: 'user' | 'assistant'; content: string; meta?: any }
 
@@ -13,15 +16,18 @@ const QUICK = [
   'Bike accident, 25 yr male, heavy bleeding from right thigh, pulse 130, bp 88/60',
   'Lips swelling and wheeze after bee sting, 30 yr female',
   '62 yr old, crushing chest pain, sweating, bp 150/90, spo2 95',
-  'Gave ecosprin 300 mg chewed at 10:42',
-  'What has this patient received so far?',
+  'Known diabetic on metformin, took ecosprin 300 mg at home. Gave sorbitrate 5 mg SL at 10:40. Can I give aspirin? Which hospital? When do I recheck vitals?',
+  'What has this patient received so far, what is his history, and any allergies?',
   'Draft the ED handover',
 ]
+const QUICK_ED = ['What has this patient received so far?', 'What is the medical history and any allergies?', "What's the BP and SpO2 trend?", 'Draft the ED handover']
 
 const store: Record<string, Msg[]> = {}
 
 export default function Copilot() {
   const toast = useToast()
+  const { can } = useAuth()
+  const readOnly = !can('copilot')
   const { data: incs, reload: reloadIncs } = useFetch(api.incidents, [], 10000)
   const { data: st } = useFetch(api.agentStatus, [], 15000)
   const [incId, setIncId] = useState<string>('')
@@ -111,10 +117,12 @@ export default function Copilot() {
           <div className="flex-1 overflow-auto px-4 py-4 space-y-4">
             {msgs.length === 0 && (
               <div className="max-w-xl mx-auto text-center pt-8">
-                <div className="font-num text-[26px] font-semibold">What are you looking at?</div>
-                <p className="text-dim mt-1.5 text-[14px]">Talk or type the way you would radio it in. Copilot checks protocol cards, flags dose and allergy problems, and logs what you report as done.</p>
+                <div className="font-num text-[26px] font-semibold">{readOnly ? 'Ask about an inbound patient' : 'What are you looking at?'}</div>
+                <p className="text-dim mt-1.5 text-[14px]">{readOnly
+                  ? 'Read-only for your role: ask what was given, the history, vitals trend or the handover. Nothing you type is logged.'
+                  : 'Talk or type the way you would radio it in, several things at once is fine. Copilot notes the history, logs what you report as done (never your questions), checks doses against this patient, and answers each question in turn.'}</p>
                 <div className="flex flex-wrap justify-center gap-2 mt-5">
-                  {QUICK.map(q => <button key={q} onClick={() => send(q)} className="chip h-auto py-1.5 px-2.5 bg-raise border border-line2 text-dim hover:text-ink text-left text-[13px]">{q}</button>)}
+                  {(readOnly ? QUICK_ED : QUICK).map(q => <button key={q} onClick={() => send(q)} className="chip h-auto py-1.5 px-2.5 bg-raise border border-line2 text-dim hover:text-ink text-left text-[13px]">{q}</button>)}
                 </div>
               </div>
             )}
@@ -248,26 +256,23 @@ function Bubble({ m, onConfirm, onCancel }: { m: Msg; onConfirm: (p: any) => voi
 
 function Dictate({ onText, disabled }: { onText: (t: string) => void; disabled?: boolean }) {
   const toast = useToast()
-  const [rec, setRec] = useState<MediaRecorder | null>(null)
+  const r = useRecorder()
   const [busy, setBusy] = useState(false)
-  const start = async () => {
+  const stop = async () => {
+    const res = await r.stop()
+    if (!res) return
+    setBusy(true)
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } })
-      const mr = new MediaRecorder(stream)
-      const chunks: BlobPart[] = []
-      mr.ondataavailable = e => chunks.push(e.data)
-      mr.onstop = async () => {
-        stream.getTracks().forEach(t => t.stop()); setRec(null); setBusy(true)
-        try {
-          const r: any = await api.asr(new Blob(chunks, { type: mr.mimeType || 'audio/webm' }))
-          r.text ? onText(r.text) : toast('info', 'No speech detected')
-        } catch (e: any) { toast('err', e.message) } finally { setBusy(false) }
-      }
-      mr.start(); setRec(mr)
-    } catch (e: any) { toast('err', 'Microphone unavailable: ' + e.message) }
+      const vl = voiceLock()
+      let out: any
+      try { out = await api.asr(res.wav, undefined, vl.on ? { on: true, speakers: vl.partners, strictness: vl.strictness } : undefined) }
+      catch (e: any) { if (/voice id is enrolled/i.test(e.message)) out = await api.asr(res.wav); else throw e }
+      out.text ? onText(out.text) : toast('info', out.voice_lock ? 'No words from an enrolled crew voice' : 'No speech detected')
+    } catch (e: any) { toast('err', e.message) } finally { setBusy(false) }
   }
+  useEffect(() => { if (r.problem) toast('err', `${r.problem.title}. ${r.problem.fix}`) }, [r.problem])
   if (busy) return <button className="btn-sec h-[52px] w-[52px] justify-center" disabled aria-label="Transcribing"><Loader2 size={18} className="animate-spin" /></button>
-  return rec
-    ? <button className="btn-danger h-[52px] w-[52px] justify-center" onClick={() => rec.stop()} aria-label="Stop dictation"><Square size={16} /></button>
-    : <button className="btn-sec h-[52px] w-[52px] justify-center" onClick={start} disabled={disabled} aria-label="Dictate" title="Dictate (offline Whisper)"><Mic size={18} /></button>
+  return r.on
+    ? <button className="btn-danger h-[52px] w-[52px] justify-center" onClick={stop} aria-label="Stop dictation"><Square size={16} /></button>
+    : <button className="btn-sec h-[52px] w-[52px] justify-center" onClick={() => r.start()} disabled={disabled} aria-label="Dictate" title="Dictate (offline Whisper, voice lock if enrolled)"><Mic size={18} /></button>
 }

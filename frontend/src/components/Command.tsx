@@ -4,7 +4,7 @@ import { AnimatePresence, motion } from 'framer-motion'
 import { Search, CornerDownLeft, Plus, Wifi, WifiOff, Lock, LogOut, Volume2, RefreshCw, Keyboard, Compass, Download, Ambulance } from 'lucide-react'
 import clsx from 'clsx'
 import { api, TRIAGE_COLOR } from '../lib/api'
-import { NAV, NAV_GROUPS } from '../lib/nav'
+import { NAV, labelOf, hintOf, visible } from '../lib/nav'
 import { readbackOn, setReadback, speak } from '../lib/speech'
 import { useAuth } from './Auth'
 import { useToast } from './ui'
@@ -28,7 +28,7 @@ export function CommandHost({ children }: { children: ReactNode }) {
   const [help, setHelp] = useState(false)
   const [tour, setTour] = useState(false)
   const nav = useNavigate()
-  const { can, user } = useAuth()
+  const { can, user, authOn } = useAuth()
   const gPending = useRef(0)
 
   // first sign-in on this device for this user → show the tour once
@@ -48,7 +48,7 @@ export function CommandHost({ children }: { children: ReactNode }) {
       if (e.key === 'g') { gPending.current = Date.now(); return }
       if (gPending.current && Date.now() - gPending.current < 1200) {
         gPending.current = 0
-        const item = NAV.find(n => n.key === e.key.toLowerCase() && (!n.right || can(n.right)))
+        const item = NAV.find(n => n.key === e.key.toLowerCase() && visible(n, user?.role, can, authOn))
         if (item) { e.preventDefault(); nav(item.to) }
         return
       }
@@ -56,7 +56,7 @@ export function CommandHost({ children }: { children: ReactNode }) {
     }
     window.addEventListener('keydown', h)
     return () => window.removeEventListener('keydown', h)
-  }, [can, nav])
+  }, [can, nav, user?.role, authOn])
 
   const ctx = useMemo(() => ({ openPalette: () => setPalette(true), openHelp: () => setHelp(true), openTour: () => setTour(true) }), [])
   return (
@@ -76,7 +76,7 @@ function Palette({ open, onClose, onHelp, onTour }: { open: boolean; onClose: ()
   const [online, setOnline] = useState<boolean | null>(null)
   const nav = useNavigate()
   const toast = useToast()
-  const { can, lock, logout, authOn } = useAuth()
+  const { can, lock, logout, authOn, user } = useAuth()
   const input = useRef<HTMLInputElement>(null)
   const list = useRef<HTMLDivElement>(null)
 
@@ -94,7 +94,8 @@ function Palette({ open, onClose, onHelp, onTour }: { open: boolean; onClose: ()
     if (can('capture')) out.push({ id: 'new', group: 'Actions', label: 'New incident', hint: 'Start capturing care', icon: Plus, keys: 'N', run: go('/capture') })
     if (can('sync')) {
       out.push({ id: 'online', group: 'Actions', label: online ? 'Go offline (dead-zone drill)' : 'Go online and sync', icon: online ? WifiOff : Wifi, run: async () => {
-        const r: any = await api.setOnline(!online)
+        let r: any
+        try { r = await api.setOnline(!online) } catch (e: any) { toast('err', e.message); return }
         toast(online ? 'info' : 'ok', online ? 'Offline · records stay signed and queued' : `Online · ${r.sync?.synced_now ?? 0} items synced`)
         window.dispatchEvent(new Event('fs:refresh'))
       } })
@@ -111,9 +112,9 @@ function Palette({ open, onClose, onHelp, onTour }: { open: boolean; onClose: ()
     if (canInstall()) out.push({ id: 'install', group: 'Actions', label: 'Install FieldScribe as an app', icon: Download, run: installApp })
     out.push({ id: 'keys', group: 'Help', label: 'Keyboard shortcuts', icon: Keyboard, keys: '?', run: onHelp })
     out.push({ id: 'tour', group: 'Help', label: 'Take the tour again', icon: Compass, run: onTour })
-    for (const g of NAV_GROUPS) for (const n of g.items) {
-      if (n.right && !can(n.right)) continue
-      out.push({ id: 'p' + n.to, group: 'Go to', label: n.label, hint: n.hint, icon: n.icon, keys: `G ${n.key.toUpperCase()}`, run: go(n.to) })
+    for (const n of NAV) {
+      if (!visible(n, user?.role, can, authOn) || out.some(c => c.id === 'p' + n.to)) continue
+      out.push({ id: 'p' + n.to, group: 'Go to', label: labelOf(n, user?.role), hint: hintOf(n, user?.role), icon: n.icon, keys: `G ${n.key.toUpperCase()}`, run: go(n.to) })
     }
     for (const i of incs) {
       const p = i.patient || {}
@@ -195,12 +196,12 @@ function Palette({ open, onClose, onHelp, onTour }: { open: boolean; onClose: ()
 }
 
 function Shortcuts({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const { can } = useAuth()
+  const { can, user, authOn } = useAuth()
   const rows: [string[], string][] = [
     [['Ctrl', 'K', 'or', '/'], 'Open the command bar'],
     [['?'], 'Show or hide this list'],
     ...(can('capture') ? [[['N'], 'New incident (Capture)'] as [string[], string]] : []),
-    ...NAV.filter(n => !n.right || can(n.right)).map(n => [['G', 'then', n.key.toUpperCase()], n.label] as [string[], string]),
+    ...NAV.filter(n => visible(n, user?.role, can, authOn)).map(n => [['G', 'then', n.key.toUpperCase()], labelOf(n, user?.role)] as [string[], string]),
     [['Esc'], 'Close any window'],
   ]
   return (
@@ -230,16 +231,18 @@ const TOUR = [
   { title: 'Welcome to FieldScribe', body: 'The patient record writes itself while you work. Everything runs on this device, so it keeps working in dead zones and syncs to the hospital when signal returns.', to: null },
   { title: 'Capture care by voice', body: 'Say what you did: “aspirin 300 mg oral at 10:42, BP 130 over 80”. FieldScribe turns it into drugs, doses, routes and vitals. You check it, it reads it back, you say “confirm”, and it’s signed.', to: '/capture', right: 'capture' },
   { title: 'Ask Copilot when unsure', body: 'Describe the patient and Copilot gives step-by-step first aid from 108 protocols. Tell it what you gave and it logs it for you after you confirm.', to: '/copilot' },
-  { title: 'Watch the clock', body: 'The bell at the top counts the things that are due: repeat vitals, adrenaline windows, tourniquet time, the golden hour. It beeps when one falls due.', to: '/' },
-  { title: 'Hand over without retelling', body: 'The emergency team sees each inbound patient, a readiness score of what’s missing, and the full signed record before you arrive.', to: '/handover' },
+  { title: 'Only your voice', body: 'Enrol your voice once (Settings → Voice ID, 20 seconds). Dictation then keeps only you and your crew partner: bystanders, relatives and the crowd are dropped before transcription.', to: '/settings#voice', right: 'voice' },
+  { title: 'Watch the clock', body: 'The bell at the top counts the things that are due: repeat vitals, adrenaline windows, tourniquet time, the golden hour. It beeps when one falls due.', to: '/shift', right: 'capture', role: 'emt' },
+  { title: 'Watch the fleet', body: 'Command centre shows every unit, what is due, and alerts across the fleet.', to: '/', right: 'fleet' },
+  { title: 'Hand over without retelling', body: 'The emergency team sees each inbound patient, a readiness score of what’s missing, the medical history and the full signed record before arrival.', to: '/handover', right: 'handover' },
   { title: 'Find anything fast', body: 'Press Ctrl K (or /) to search incidents, jump to pages or run actions. Press ? for every shortcut. You can replay this tour from the command bar.', to: null },
 ]
 
 function Tour({ open, onClose }: { open: boolean; onClose: () => void }) {
   const [i, setI] = useState(0)
   const nav = useNavigate()
-  const { can } = useAuth()
-  const steps = TOUR.filter(s => !s.right || can(s.right))
+  const { can, user } = useAuth()
+  const steps = TOUR.filter((s: any) => (!s.right || can(s.right)) && (!s.role || s.role === user?.role))
   useEffect(() => { if (open) setI(0) }, [open])
   if (!open) return null
   const s = steps[Math.min(i, steps.length - 1)]

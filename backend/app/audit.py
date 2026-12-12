@@ -3,11 +3,13 @@ Tamper-evident audit ledger.
 
 Each event is appended as a block:
     payload_hash = SHA-256(canonical_json(payload))
-    hash         = SHA-256(canonical_json({seq, ts, incident_id, event_type, payload_hash, prev_hash}))
+    hash         = SHA-256(canonical_json({seq, ts, incident_id, event_type, payload_hash, prev_hash, signer, v}))
     signature    = Ed25519_sign(device_key, hash)
-Changing any historical payload breaks its payload_hash; changing any header
-breaks the chain link of every later block; forging a block requires the
-device's private key. `verify()` replays the whole chain.
+Changing any historical payload breaks its payload_hash; changing any header (including who signed) breaks its
+hash; re-hashing an edited block breaks its signature and the link from the next block; deleting a block leaves a
+gap and a broken link; cutting blocks off the end is caught by the signed head checkpoint kept outside the
+database. `verify()` replays the whole chain and says exactly which check failed at which block.
+Blocks written before header v2 (no signer in the hash) still verify with the v1 rule.
 """
 from __future__ import annotations
 
@@ -73,9 +75,53 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def header(seq, ts, incident_id, event_type, payload_hash, prev_hash) -> dict:
-    return {"seq": seq, "ts": ts, "incident_id": incident_id, "event_type": event_type,
-            "payload_hash": payload_hash, "prev_hash": prev_hash}
+HEADER_V = 2
+
+
+def header(seq, ts, incident_id, event_type, payload_hash, prev_hash, signer=None, v: int | None = None) -> dict:
+    h = {"seq": seq, "ts": ts, "incident_id": incident_id, "event_type": event_type,
+         "payload_hash": payload_hash, "prev_hash": prev_hash}
+    if v and v >= 2:
+        h.update({"signer": signer, "v": v})
+    return h
+
+
+def _checkpoint_file() -> Path:
+    return KEY_DIR / "ledger_head.json"
+
+
+def _write_checkpoint(seq: int, h: str) -> None:
+    """Signed note of the newest block, kept outside the database: cutting blocks off the end of the chain is then
+    detectable (the hub keeps the same head at every sync)."""
+    try:
+        body = {"seq": seq, "hash": h, "at": now_iso()}
+        sig = base64.b64encode(key().sign(canonical(body))).decode()
+        KEY_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = _checkpoint_file().with_suffix(".tmp")
+        tmp.write_text(json.dumps({**body, "signature": sig, "key_id": key_id()}))
+        os.replace(tmp, _checkpoint_file())
+    except OSError:
+        pass
+
+
+def clear_checkpoint() -> None:
+    try:
+        _checkpoint_file().unlink()
+    except OSError:
+        pass
+
+
+def checkpoint() -> dict | None:
+    f = _checkpoint_file()
+    if not f.exists():
+        return None
+    try:
+        d = json.loads(f.read_text())
+        body = {k: d[k] for k in ("seq", "hash", "at")}
+        key().public_key().verify(base64.b64decode(d["signature"]), canonical(body))
+        return {**body, "valid": True}
+    except Exception:
+        return {"valid": False}
 
 
 def append(event_type: str, incident_id: str | None, payload: dict, signer: str, ts: str | None = None, con=None) -> dict:
@@ -85,11 +131,12 @@ def append(event_type: str, incident_id: str | None, payload: dict, signer: str,
         prev = last["hash"] if last else GENESIS
         t = ts or now_iso()
         ph = sha256(canonical(payload))
-        h = sha256(canonical(header(seq, t, incident_id, event_type, ph, prev)))
+        h = sha256(canonical(header(seq, t, incident_id, event_type, ph, prev, signer, HEADER_V)))
         sig = base64.b64encode(key().sign(bytes.fromhex(h))).decode()
-        c.execute("INSERT INTO ledger(seq,ts,incident_id,event_type,payload,payload_hash,prev_hash,hash,signature,signer,key_id)"
-                  " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                  (seq, t, incident_id, event_type, canonical(payload).decode(), ph, prev, h, sig, signer, key_id()))
+        c.execute("INSERT INTO ledger(seq,ts,incident_id,event_type,payload,payload_hash,prev_hash,hash,signature,signer,key_id,hv)"
+                  " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                  (seq, t, incident_id, event_type, canonical(payload).decode(), ph, prev, h, sig, signer, key_id(), HEADER_V))
+        _write_checkpoint(seq, h)
         return {"seq": seq, "hash": h, "prev_hash": prev, "ts": t, "signature": sig}
     if con is not None:
         return _do(con)
@@ -97,70 +144,165 @@ def append(event_type: str, incident_id: str | None, payload: dict, signer: str,
         return _do(c)
 
 
-def verify(incident_id: str | None = None) -> dict:
+def verify(incident_id: str | None = None, detail: bool = False) -> dict:
+    """Replay the chain. Per block: payload hash, header hash, Ed25519 signature, link to the previous block and an
+    unbroken sequence; then the signed head checkpoint (blocks cut off the end)."""
     rows = db.q("SELECT * FROM ledger ORDER BY seq")
     pub: Ed25519PublicKey = key().public_key()
     prev = GENESIS
+    prev_seq = 0
     problems = []
-    checked = 0
+    checks = []
     for r in rows:
-        checked += 1
         ph = sha256(r["payload"].encode())
         issues = []
-        if ph != r["payload_hash"]:
+        c = {"seq": r["seq"], "payload": ph == r["payload_hash"], "link": r["prev_hash"] == prev, "order": r["seq"] == prev_seq + 1}
+        if not c["order"]:
+            issues.append(f"blocks #{prev_seq + 1}{'' if r['seq'] - prev_seq == 2 else '-#' + str(r['seq'] - 1)} missing (sequence gap)")
+        if not c["payload"]:
             issues.append("payload modified (payload hash mismatch)")
-        if r["prev_hash"] != prev:
-            issues.append("chain link broken (prev_hash mismatch)")
-        h = sha256(canonical(header(r["seq"], r["ts"], r["incident_id"], r["event_type"], r["payload_hash"], r["prev_hash"])))
-        if h != r["hash"]:
+        if not c["link"]:
+            issues.append("chain link broken (prev_hash does not match the previous block)")
+        h = sha256(canonical(header(r["seq"], r["ts"], r["incident_id"], r["event_type"], r["payload_hash"], r["prev_hash"],
+                                    r.get("signer"), r.get("hv"))))
+        c["header"] = h == r["hash"]
+        if not c["header"]:
             issues.append("block header modified (hash mismatch)")
         try:
             pub.verify(base64.b64decode(r["signature"]), bytes.fromhex(r["hash"]))
+            c["signature"] = True
         except (InvalidSignature, ValueError):
-            issues.append("signature invalid")
+            c["signature"] = False
+            issues.append("signature invalid (block re-written without the device key)")
         if issues:
             problems.append({"seq": r["seq"], "event_type": r["event_type"], "incident_id": r["incident_id"], "issues": issues})
+        if detail:
+            checks.append(c)
         prev = r["hash"]
+        prev_seq = r["seq"]
+    cp = checkpoint()
+    truncated = None
+    if cp and cp.get("valid") and cp["seq"] > prev_seq:
+        truncated = {"expected_seq": cp["seq"], "last_seq": prev_seq, "missing": cp["seq"] - prev_seq}
+        problems.append({"seq": prev_seq + 1, "event_type": "CHAIN_END", "incident_id": None,
+                         "issues": [f"{cp['seq'] - prev_seq} block(s) cut off the end (signed head says #{cp['seq']})"]})
+    elif cp and cp.get("valid") and cp["seq"] == prev_seq and rows and cp["hash"] != rows[-1]["hash"]:
+        problems.append({"seq": prev_seq, "event_type": rows[-1]["event_type"], "incident_id": rows[-1]["incident_id"],
+                         "issues": ["newest block replaced (does not match the signed head)"]})
     scoped = [p for p in problems if incident_id is None or p["incident_id"] == incident_id]
-    return {
+    out = {
         "valid": not problems,
         "scope_valid": not scoped,
-        "blocks": checked,
+        "blocks": len(rows),
         "head": rows[-1]["hash"] if rows else GENESIS,
         "problems": problems,
-        "first_bad_seq": problems[0]["seq"] if problems else None,
+        "first_bad_seq": min(p["seq"] for p in problems) if problems else None,
+        "truncated": truncated,
+        "checkpoint": {"seq": cp["seq"], "at": cp["at"]} if cp and cp.get("valid") else None,
         "key_id": key_id(),
         "algorithm": "SHA-256 hash chain + Ed25519 signatures",
         "verified_at": now_iso(),
     }
+    if detail:
+        out["checks"] = checks
+    return out
 
 
-def tamper(seq: int | None = None) -> dict:
-    """Demo only: silently edit a historical payload the way an insider might."""
+ATTACKS = {
+    "edit": "Change a signed dose (x10) straight in the database",
+    "rehash": "Change a dose and recompute its hashes to cover the tracks",
+    "signer": "Change who signed a block",
+    "delete": "Delete a signed block from the middle of the chain",
+    "truncate": "Cut the newest blocks off the end of the chain",
+}
+
+
+def _target(c, seq):
+    """The block to attack: the one asked for, else the newest signed record that has a dose and is not the very last
+    block (so the broken link to the next block is visible too)."""
+    if seq:
+        return c.execute("SELECT * FROM ledger WHERE seq=?", (seq,)).fetchone()
+    last = (c.execute("SELECT MAX(seq) m FROM ledger").fetchone() or {"m": 0})["m"]
+    rows = c.execute("SELECT * FROM ledger WHERE event_type='RECORD_SIGNED' ORDER BY seq DESC LIMIT 40").fetchall()
+    for r in rows:
+        if r["seq"] == last:
+            continue
+        try:
+            p = json.loads(r["payload"])
+        except ValueError:
+            continue
+        if any(isinstance((e.get("fields") or {}).get("dose"), (int, float)) for e in p.get("entries", [])):
+            return r
+    return rows[0] if rows else None
+
+
+def _backup(c, row):
+    c.execute("CREATE TABLE IF NOT EXISTS tamper_rows (seq INTEGER PRIMARY KEY, row TEXT)")
+    c.execute("INSERT OR IGNORE INTO tamper_rows(seq,row) VALUES(?,?)", (row["seq"], json.dumps(dict(row))))
+
+
+def _bump_dose(payload: dict) -> str:
+    for item in payload.get("entries", []):
+        f = item.get("fields") or item
+        if isinstance(f, dict) and isinstance(f.get("dose"), (int, float)):
+            f["dose"] = float(f["dose"]) * 10
+            return f"{item.get('name', 'entry')} dose {f['dose'] / 10:g} -> {f['dose']:g}"
+    payload["tampered"] = True
+    return "payload field added"
+
+
+def tamper(seq: int | None = None, mode: str = "edit") -> dict:
+    """Demo only: change history the way an insider with database access might, so verification can catch it."""
+    if mode not in ATTACKS:
+        return {"ok": False, "error": f"unknown attack {mode}"}
     with db.tx() as c:
-        row = c.execute("SELECT * FROM ledger WHERE event_type='RECORD_SIGNED' ORDER BY seq " + ("" if seq else "DESC") + " LIMIT 1"
-                        if seq is None else "SELECT * FROM ledger WHERE seq=?", () if seq is None else (seq,)).fetchone()
+        row = _target(c, seq)
         if not row:
             return {"ok": False, "error": "no block to tamper"}
-        c.execute("INSERT OR IGNORE INTO tamper_backup(seq,payload) VALUES(?,?)", (row["seq"], row["payload"]))
+        row = dict(row)
+        if mode == "truncate":
+            tail = c.execute("SELECT * FROM ledger ORDER BY seq DESC LIMIT 2").fetchall()
+            for t in tail:
+                _backup(c, t)
+                c.execute("DELETE FROM ledger WHERE seq=?", (t["seq"],))
+            return {"ok": True, "mode": mode, "seq": min(t["seq"] for t in tail), "change": f"deleted blocks #{', #'.join(str(t['seq']) for t in reversed(tail))}"}
+        if mode == "delete":
+            if row["seq"] == c.execute("SELECT MAX(seq) m FROM ledger").fetchone()["m"]:
+                row = dict(c.execute("SELECT * FROM ledger WHERE seq < ? ORDER BY seq DESC LIMIT 1", (row["seq"],)).fetchone() or row)
+            _backup(c, row)
+            c.execute("DELETE FROM ledger WHERE seq=?", (row["seq"],))
+            return {"ok": True, "mode": mode, "seq": row["seq"], "change": f"deleted block #{row['seq']} ({row['event_type'].lower().replace('_', ' ')})"}
+        _backup(c, row)
+        if mode == "signer":
+            c.execute("UPDATE ledger SET signer=? WHERE seq=?", ("Someone Else", row["seq"]))
+            return {"ok": True, "mode": mode, "seq": row["seq"], "change": f"signer '{row['signer']}' -> 'Someone Else'"}
         payload = json.loads(row["payload"])
-        changed = "payload"
-        for item in payload.get("entries", []):
-            f = item.get("fields") or item
-            if isinstance(f, dict) and f.get("dose") not in (None, ""):
-                f["dose"] = float(f["dose"]) * 10
-                changed = f"{item.get('name', 'entry')} dose x10"
-                break
-        else:
-            payload["tampered"] = True
-        c.execute("UPDATE ledger SET payload=? WHERE seq=?", (canonical(payload).decode(), row["seq"]))
-    return {"ok": True, "seq": row["seq"], "change": changed}
+        change = _bump_dose(payload)
+        raw = canonical(payload).decode()
+        if mode == "edit":
+            c.execute("UPDATE ledger SET payload=? WHERE seq=?", (raw, row["seq"]))
+        else:  # rehash: a careful attacker recomputes both hashes, but cannot sign without the device's private key
+            ph = sha256(raw.encode())
+            h = sha256(canonical(header(row["seq"], row["ts"], row["incident_id"], row["event_type"], ph, row["prev_hash"],
+                                        row.get("signer"), row.get("hv"))))
+            c.execute("UPDATE ledger SET payload=?, payload_hash=?, hash=? WHERE seq=?", (raw, ph, h, row["seq"]))
+            change += ", hashes recomputed"
+    return {"ok": True, "mode": mode, "seq": row["seq"], "change": change}
 
 
 def restore() -> dict:
     with db.tx() as c:
-        rows = c.execute("SELECT * FROM tamper_backup").fetchall()
-        for r in rows:
+        c.execute("CREATE TABLE IF NOT EXISTS tamper_rows (seq INTEGER PRIMARY KEY, row TEXT)")
+        n = 0
+        for r in c.execute("SELECT * FROM tamper_backup").fetchall():      # drills from older versions
             c.execute("UPDATE ledger SET payload=? WHERE seq=?", (r["payload"], r["seq"]))
+            n += 1
         c.execute("DELETE FROM tamper_backup")
-    return {"ok": True, "restored": len(rows)}
+        for r in c.execute("SELECT * FROM tamper_rows ORDER BY seq").fetchall():
+            row = json.loads(r["row"])
+            cols = [k for k in row if k in ("seq", "ts", "incident_id", "event_type", "payload", "payload_hash", "prev_hash", "hash",
+                                             "signature", "signer", "key_id", "hv")]
+            c.execute(f"INSERT OR REPLACE INTO ledger({','.join(cols)}) VALUES({','.join('?' * len(cols))})", tuple(row[k] for k in cols))
+            n += 1
+        c.execute("DELETE FROM tamper_rows")
+    return {"ok": True, "restored": n}

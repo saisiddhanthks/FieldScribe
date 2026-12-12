@@ -23,7 +23,7 @@ from .agent import agent as copilot, protocols as protocol_cards  # noqa: E402
 from .nlp import lexicon as L
 from .nlp.ner import extract
 
-app = FastAPI(title="FieldScribe API", version="2.1.0",
+app = FastAPI(title="FieldScribe API", version="2.0.0",
               description="Offline voice-to-structured clinical record generator for first responders.")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 app.add_middleware(GZipMiddleware, minimum_size=2048)
@@ -47,6 +47,9 @@ async def _auth_mw(request, call_next):
         return JSONResponse({"detail": "Login required", "code": "AUTH"}, status_code=401)
     if right not in user["rights"]:
         return JSONResponse({"detail": f"Your role ({user['role']}) cannot do this", "code": "ROLE"}, status_code=403)
+    if auth.blocked_incident(request.url.path, dict(request.query_params), user):
+        # outside this user's scope: answer exactly like a missing record so its existence isn't revealed
+        return JSONResponse({"detail": "incident not found"}, status_code=404)
     tok = auth.CURRENT.set(user)
     try:
         return await call_next(request)
@@ -66,6 +69,7 @@ def _startup():
     _STARTED = True
     db.get()
     auth.ensure_users()
+    auth.backfill_hospitals()
     audit.key()
     from .nlp import transformer_ner
     if transformer_ner.available():
@@ -168,6 +172,7 @@ class UserIn(BaseModel):
     name: str = Field(..., max_length=60)
     role: str
     pin: str = Field(..., max_length=12)
+    hospital: str | None = Field(None, max_length=80)
 
 
 class UserPatch(BaseModel):
@@ -175,6 +180,7 @@ class UserPatch(BaseModel):
     pin: str | None = Field(None, max_length=12)
     name: str | None = Field(None, max_length=60)
     role: str | None = None
+    hospital: str | None = Field(None, max_length=80)
 
 
 @app.get("/api/admin/users")
@@ -184,7 +190,7 @@ def admin_users():
 
 @app.post("/api/admin/users")
 def admin_user_create(body: UserIn):
-    r = auth.admin_create(body.id, body.name, body.role, body.pin)
+    r = auth.admin_create(body.id, body.name, body.role, body.pin, body.hospital)
     if not r["ok"]:
         raise HTTPException(400, r["error"])
     return r
@@ -192,7 +198,7 @@ def admin_user_create(body: UserIn):
 
 @app.patch("/api/admin/users/{uid}")
 def admin_user_update(uid: str, body: UserPatch):
-    r = auth.admin_update(uid, auth.current()["id"], body.active, body.pin, body.name, body.role)
+    r = auth.admin_update(uid, auth.current()["id"], body.active, body.pin, body.name, body.role, body.hospital)
     if not r["ok"]:
         raise HTTPException(400, r["error"])
     return r
@@ -244,6 +250,21 @@ def localai_prefer(body: PreferIn):
     from . import localai
     localai.set_prefer_offline(body.on)
     return {"prefer_offline": localai.prefer_offline()}
+
+
+@app.get("/api/device/mic")
+def device_mic():
+    from . import health as H
+    return H.mic()
+
+
+@app.post("/api/device/mic/settings")
+def device_mic_settings(request: Request):
+    """Open Windows' microphone privacy page on this laptop (only for the laptop's own window, never a phone)."""
+    from . import health as H
+    if (request.client.host if request.client else "") not in ("127.0.0.1", "::1", "localhost"):
+        raise HTTPException(403, "Only from the laptop itself")
+    return {"opened": H.open_mic_settings()}
 
 
 @app.get("/api/health/checks")
@@ -317,30 +338,133 @@ def set_online(body: OnlineIn):
 @app.post("/api/extract")
 def api_extract(body: ExtractIn):
     t0 = time.perf_counter()
-    r = extract(body.text, services.history_for(body.incident_id))
+    r = extract(body.text, services.history_for(body.incident_id), patient=services.patient_for(body.incident_id))
     r["latency_ms"] = round((time.perf_counter() - t0) * 1000, 2)
     return r
 
 
+def _voice_roster(speakers: str | None) -> dict:
+    """Voiceprints the dictation is locked to: the signed-in person plus any crew partners they picked."""
+    from . import voiceid
+    u = auth.current()
+    ids = [x for x in (speakers or "").split(",") if x.strip()]
+    if u["id"] not in ids:
+        ids.insert(0, u["id"])
+    if not auth.can("all_incidents"):
+        # a crew member can only lock dictation to enrolled crew (not to the ED or supervisor accounts)
+        crew = {r["user_id"] for r in voiceid.roster() if r.get("role") == "emt"}
+        ids = [i for i in ids if i == u["id"] or i in crew]
+    return voiceid.prints_for(ids)
+
+
 @app.post("/api/asr")
-async def api_asr(file: UploadFile = File(...), language: str = Form("en")):
-    if not asr.AVAILABLE:
-        raise HTTPException(503, "Offline ASR engine not installed. pip install faster-whisper, then restart.")
+async def api_asr(file: UploadFile = File(...), language: str = Form("en"), voice_lock: str = Form("0"),
+                  speakers: str = Form(""), strictness: str = Form("normal")):
+    from . import voiceid
     data = await file.read()
     if not data:
         raise HTTPException(400, "empty audio")
-    suffix = Path(file.filename or "a.webm").suffix or ".webm"
+    suffix = Path(file.filename or "a.wav").suffix or ".wav"
     try:
-        if language not in asr.LANGS:
-            language = "en"
-        r = asr.transcribe(data, suffix, None if language == "auto" else language)
-        if r.get("text"):
-            from .nlp import indic
-            mix = indic.to_english(r["text"])
-            r["code_mixed"] = {"mixed": mix["mixed"], "language": mix.get("language"), "english": mix["text"] if mix["mixed"] else None}
-        return r
+        audio = voiceid.decode(data, suffix)
+    except Exception as e:
+        raise HTTPException(400, f"Could not read the recording ({e}). Try again; if it keeps failing, check Settings > Microphone.")
+    lock = None
+    if voice_lock == "1" and voiceid.available():
+        prints = _voice_roster(speakers)
+        if not prints:
+            raise HTTPException(409, "Voice lock is on but no voice ID is enrolled for you. Enrol in Settings > Voice ID, or switch the lock off.")
+        f = voiceid.filter_speakers(audio, prints, strictness if strictness in voiceid.STRICTNESS else "normal")
+        lock = {k: f.get(k) for k in ("segments", "voices", "kept_s", "dropped_s", "speech_s", "snr_db", "noise_profile", "fallback", "ms")}
+        lock["speakers"] = list(prints)
+        audio = f["audio"]
+    if not asr.AVAILABLE:
+        raise HTTPException(503, "Offline ASR engine not installed. pip install faster-whisper, then restart.")
+    if language not in asr.LANGS:
+        language = "en"
+    try:
+        r = asr.transcribe_audio(audio, None if language == "auto" else language)
     except Exception as e:
         raise HTTPException(500, f"ASR failed: {e}")
+    if lock is not None:
+        r["voice_lock"] = lock
+    if r.get("text"):
+        from .nlp import indic
+        mix = indic.to_english(r["text"])
+        r["code_mixed"] = {"mixed": mix["mixed"], "language": mix.get("language"), "english": mix["text"] if mix["mixed"] else None}
+    return r
+
+
+# ------------------------------------------------------------------ voice ID (speaker-locked dictation)
+
+@app.get("/api/voice/status")
+def voice_status():
+    from . import voiceid
+    u = auth.current()
+    me = voiceid.status_for(u["id"]) if voiceid.available() else None
+    roster = voiceid.roster() if voiceid.available() else []
+    return {**voiceid.info(), "me": me, "roster": [r for r in roster if r.get("role") == "emt" or r["user_id"] == u["id"]],
+            "phrases": ENROL_PHRASES}
+
+
+ENROL_PHRASES = [
+    "Gave aspirin three hundred milligrams orally at ten forty two, patient chewed it.",
+    "Blood pressure one forty over ninety, pulse ninety six, oxygen saturation ninety four percent on room air.",
+    "Started normal saline five hundred millilitres I V, patient is conscious, talking, and comfortable.",
+]
+
+
+@app.post("/api/voice/enroll")
+async def voice_enroll(files: list[UploadFile] = File(...)):
+    from . import voiceid
+    if not voiceid.available():
+        raise HTTPException(503, "Voice ID model file is missing (backend/app/assets/voiceid_ge2e.npz)")
+    if len(files) < 3 or len(files) > 6:
+        raise HTTPException(400, "Record three phrases")
+    clips = []
+    for f in files:
+        b = await f.read()
+        if len(b) > 8_000_000:
+            raise HTTPException(413, "Phrase too long")
+        try:
+            clips.append(voiceid.decode(b, Path(f.filename or "a.wav").suffix or ".wav"))
+        except Exception as e:
+            raise HTTPException(400, f"Could not read a recording: {e}")
+    vp = voiceid.build_voiceprint(clips)
+    if not vp["ok"]:
+        return JSONResponse({"ok": False, "problems": vp["problems"], **{k: v for k, v in vp.items() if k not in ("ok", "problems")}}, status_code=422)
+    st = voiceid.save(auth.current(), vp)
+    return {"ok": True, "status": st, "quality": {k: vp[k] for k in ("threshold", "consistency", "speech_seconds", "clips")}}
+
+
+@app.post("/api/voice/verify")
+async def voice_verify(file: UploadFile = File(...)):
+    """'Is this me?' check after enrolling: scores one phrase against every enrolled crew voice."""
+    from . import voiceid
+    b = await file.read()
+    try:
+        wav = voiceid.decode(b, Path(file.filename or "a.wav").suffix or ".wav")
+    except Exception as e:
+        raise HTTPException(400, f"Could not read the recording: {e}")
+    if len(voiceid.trim_silence(voiceid.normalize_volume(wav))) < voiceid.SR * 1.2:
+        raise HTTPException(422, "Too little speech. Say a full sentence.")
+    ids = [r["user_id"] for r in voiceid.roster() if r.get("role") == "emt" or r["user_id"] == auth.current()["id"]]
+    scores = voiceid.score_clip(wav, voiceid.prints_for(ids))
+    me = next((s for s in scores if s["name"] == auth.current()["name"]), None)
+    return {"scores": scores, "me": me, "recognised_as": scores[0]["name"] if scores and scores[0]["match"] else None}
+
+
+@app.delete("/api/voice/{uid}")
+def voice_delete(uid: str):
+    from . import voiceid
+    u = auth.current()
+    if uid == "me":
+        uid = u["id"]
+    if uid != u["id"] and not auth.can("admin"):
+        raise HTTPException(403, "You can only delete your own voice ID")
+    if not voiceid.delete(uid, u["name"]):
+        raise HTTPException(404, "No voice ID enrolled")
+    return {"ok": True}
 
 
 @app.post("/api/asr/warmup")
@@ -366,7 +490,12 @@ def incidents(status: str | None = None):
 
 @app.post("/api/incidents")
 def new_incident(body: IncidentIn):
-    return services.create_incident(body.model_dump(exclude_none=True))
+    d = body.model_dump(exclude_none=True)
+    u = auth.current()
+    if auth.enabled() and u["role"] == "emt":
+        d["crew"] = u["name"]          # crew open incidents for themselves; only a supervisor assigns another crew
+        d["team"] = [u["id"]]
+    return services.create_incident(d)
 
 
 @app.get("/api/incidents/{iid}")
@@ -480,6 +609,22 @@ def incident_refusal(iid: str, body: RefusalIn):
     return _field_call(field.set_refusal, iid, body.model_dump(), _actor())
 
 
+class HistoryIn(BaseModel):
+    statement: str = Field("", max_length=2000)
+    remove: list[str] = []
+    reason: str | None = Field(None, max_length=200)
+
+
+@app.post("/api/incidents/{iid}/history")
+def incident_history(iid: str, body: HistoryIn):
+    try:
+        return services.add_history(iid, body.statement, _actor(), body.remove, body.reason)
+    except KeyError:
+        raise HTTPException(404, "incident not found")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
 @app.get("/api/incidents/{iid}/access")
 def incident_access(iid: str):
     from . import field
@@ -519,7 +664,8 @@ def mci_close(eid: str):
 @app.patch("/api/incidents/{iid}")
 def patch_incident(iid: str, body: IncidentPatch):
     try:
-        return services.update_incident(iid, body.model_dump(exclude_none=True, exclude={"actor"}), body.actor or "EMT")
+        return services.update_incident(iid, body.model_dump(exclude_none=True, exclude={"actor"}),
+                                        _actor() if auth.enabled() else (body.actor or "EMT"))
     except KeyError:
         raise HTTPException(404, "incident not found")
 
@@ -636,34 +782,62 @@ def hub_edit(iid: str):
 
 @app.get("/api/ledger")
 def ledger(incident_id: str | None = None, limit: int = 200):
-    rows = db.q("SELECT seq,ts,incident_id,event_type,payload,payload_hash,prev_hash,hash,signature,signer,key_id FROM ledger "
+    rows = db.q("SELECT seq,ts,incident_id,event_type,payload,payload_hash,prev_hash,hash,signature,signer,key_id,hv FROM ledger "
                 + ("WHERE incident_id=? " if incident_id else "") + "ORDER BY seq DESC LIMIT ?",
-                (incident_id, limit) if incident_id else (limit,))
+                (incident_id, min(max(limit, 1), 5000)) if incident_id else (min(max(limit, 1), 5000),))
+    visible = _visible_ids()
     for r in rows:
-        r["payload"] = db.jload(r["payload"], {})
+        if visible is not None and r["incident_id"] and r["incident_id"] not in visible:
+            # other crews' / hospitals' patients: the block's hashes and signature stay visible (so anyone can
+            # still replay the chain), the clinical payload does not
+            r["payload"] = {"redacted": True, "reason": "Outside your access: another crew's or hospital's patient"}
+            r["redacted"] = True
+        else:
+            r["payload_raw"] = r["payload"]          # exact bytes the payload hash commits to (lets the browser re-check it)
+            r["payload"] = db.jload(r["payload"], {})
     return rows
 
 
+def _visible_ids() -> set | None:
+    """Incident ids the signed-in user may see; None means everything."""
+    u = auth.CURRENT.get()
+    if u is None or "all_incidents" in u["rights"]:
+        return None
+    return {r["id"] for r in db.q("SELECT id, crew, destination, handover_by, mci_id, team FROM incidents") if auth.sees(r, u)}
+
+
 @app.get("/api/ledger/verify")
-def ledger_verify(incident_id: str | None = None):
-    return audit.verify(incident_id)
+def ledger_verify(incident_id: str | None = None, detail: bool = False):
+    return audit.verify(incident_id, detail)
+
+
+@app.get("/api/ledger/attacks")
+def ledger_attacks():
+    return {"attacks": [{"mode": k, "label": v} for k, v in audit.ATTACKS.items()], "public_key": audit.public_key_b64(), "key_id": audit.key_id()}
 
 
 @app.post("/api/ledger/tamper")
-def ledger_tamper(seq: int | None = None):
-    return {"tamper": audit.tamper(seq), "verify": audit.verify()}
+def ledger_tamper(seq: int | None = None, mode: str = "edit"):
+    t = audit.tamper(seq, mode)
+    if not t.get("ok"):
+        raise HTTPException(400, t.get("error", "tamper failed"))
+    return {"tamper": t, "verify": audit.verify(detail=True)}
 
 
 @app.post("/api/ledger/restore")
 def ledger_restore():
-    return {"restore": audit.restore(), "verify": audit.verify()}
+    return {"restore": audit.restore(), "verify": audit.verify(detail=True)}
 
 
 # ------------------------------------------------------------------ sync / analytics / eval / lexicon
 
 @app.get("/api/sync")
 def sync():
-    return services.sync_state()
+    st = services.sync_state()
+    if not auth.can("device"):
+        visible = _visible_ids()
+        st["items"] = [i for i in st["items"] if visible is None or i["incident_id"] in visible]
+    return st
 
 
 @app.post("/api/sync/run")

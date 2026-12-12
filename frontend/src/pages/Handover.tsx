@@ -42,8 +42,8 @@ export default function Handover() {
   return (
     <div className="max-w-[1600px] mx-auto space-y-4">
       <div>
-        <h1 className="font-num text-[34px] font-semibold leading-none">ED handover</h1>
-        <p className="text-dim mt-1.5">Records arrive before the patient does. Read the summary, then acknowledge at the bedside.</p>
+        <h1 className="font-num text-[34px] font-semibold leading-none">{user?.role === 'ed' ? `Inbound to ${user.hospital || 'your hospital'}` : 'ED handover'}</h1>
+        <p className="text-dim mt-1.5">Records arrive before the patient does: history, allergies and every dose. Read the summary, then acknowledge at the bedside.</p>
       </div>
       <div className="grid grid-cols-12 gap-4">
         <Panel className="col-span-12 lg:col-span-4" title="Incoming" sub="Sorted by triage, then arrival">
@@ -104,6 +104,7 @@ function Summary({ inc, by, setBy, ack, who, allowed }: any) {
     ['Time', `Call ${inc.workflow?.call_received || '—'} · scene ${inc.workflow?.at_scene || '—'} · left ${inc.workflow?.left_scene || '—'}`],
     ['Mechanism', inc.complaint || '—'],
     ['Injuries / illness', (p.chief_complaints || []).join(', ') || '—'],
+    ['History', historyLine(p.history) || 'Not recorded'],
     ['Signs', Object.values(latest).filter((v: any) => v.name !== 'pupils').map((v: any) => `${VITAL_LABEL[v.name]} ${v.value}`).join(' · ') || '—'],
     ['Treatment', `${meds.filter((m: any) => m.status !== 'withheld').length} medications · ${procs.length} procedures`],
   ]
@@ -171,4 +172,18 @@ function Summary({ inc, by, setBy, ack, who, allowed }: any) {
       </Panel>
     </>
   )
+}
+
+
+function historyLine(h: any): string {
+  if (!h) return ''
+  const parts: string[] = []
+  if (h.none_known) parts.push('no significant past history')
+  if (h.conditions?.length) parts.push('K/c/o ' + h.conditions.map((c: any) => c.name + (c.weeks ? ` (${c.weeks} wk)` : '')).join(', '))
+  if (h.medications?.length) parts.push('on ' + h.medications.map((m: any) => m.name + (m.dose ? ` ${m.dose}` : '')).join(', '))
+  if (h.pre_arrival?.length) parts.push('took before arrival: ' + h.pre_arrival.map((m: any) => m.name + (m.dose ? ` ${m.dose}` : '') + (m.time ? ` at ${m.time}` : '')).join(', '))
+  if (h.procedures?.length) parts.push('past: ' + h.procedures.map((x: any) => x.name).join(', '))
+  if (h.social?.length) parts.push(h.social.join(', ').toLowerCase())
+  if (h.negatives?.length) parts.push('no ' + h.negatives.map((x: any) => x.name.toLowerCase()).join(', '))
+  return parts.join(' · ')
 }

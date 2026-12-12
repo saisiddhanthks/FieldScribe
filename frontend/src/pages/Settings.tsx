@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { useLocation } from 'react-router-dom'
 import { Cpu, Play, Brain, CloudOff, CheckCircle2, AlertTriangle, XCircle, Copy, RefreshCw, UserPlus, KeyRound, Power, Volume2, Download, Keyboard, Compass, MonitorSmartphone, ShieldCheck } from 'lucide-react'
 import clsx from 'clsx'
 import { api } from '../lib/api'
@@ -7,23 +8,32 @@ import { useAuth } from '../components/Auth'
 import { canInstall, installApp, useCommandUI } from '../components/Command'
 import { readbackOn, setReadback, speak } from '../lib/speech'
 import { ASR_LANGS, asrLang, setAsrLang } from '../lib/lang'
+import { VoiceId } from '../components/VoiceId'
+import { MicCheck } from '../components/Mic'
 
 const ROLE: Record<string, string> = { emt: 'Ambulance crew', ed: 'Emergency dept', admin: 'Supervisor' }
 const RIGHT: Record<string, string> = {
-  read: 'View records', capture: 'Capture care', sign: 'Sign records', amend: 'Amend and void entries', copilot: 'Copilot can log care',
+  read: 'View your records', capture: 'Capture care', sign: 'Sign records', amend: 'Amend and void entries', copilot: 'Copilot can log care',
   copilot_read: 'Ask Copilot', sync: 'Sync to hub', handover: 'Accept handovers', admin: 'Manage users and drills',
+  mci: 'Mass-casualty triage', voice: 'Voice ID', ledger: 'View and verify the audit chain', fleet: 'See the whole fleet',
+  lab: 'Model lab', device: 'Device, keys and readiness', all_incidents: 'See every incident',
 }
+const HOSPITALS = ['Victoria Hospital', 'NIMHANS', 'Jayadeva Institute of Cardiology', 'K.C. General Hospital', "St. John's Medical College Hospital"]
 
 export default function Settings() {
   const { user, can, authOn } = useAuth()
   const tabs = [
     { k: 'account', label: 'My account', show: authOn },
+    { k: 'voice', label: 'Voice ID', show: can('voice') },
+    { k: 'mic', label: 'Microphone', show: true },
     { k: 'users', label: 'Users', show: authOn && can('admin') },
-    { k: 'ai', label: 'Offline AI', show: true },
-    { k: 'ready', label: 'Readiness check', show: true },
+    { k: 'ai', label: 'Offline AI', show: can('admin') },
+    { k: 'ready', label: 'Readiness check', show: can('device') },
     { k: 'prefs', label: 'Preferences & app', show: true },
   ].filter(t => t.show)
+  const loc = useLocation()
   const [tab, setTab] = useState(() => (typeof location !== 'undefined' && location.hash.slice(1)) || tabs[0].k)
+  useEffect(() => { const h = loc.hash.slice(1); if (h && h !== tab) setTab(h) }, [loc.hash])      // links like /settings#voice
   useEffect(() => { history.replaceState(null, '', `#${tab}`) }, [tab])
   const cur = tabs.find(t => t.k === tab) ? tab : tabs[0].k
   return (
@@ -41,6 +51,8 @@ export default function Settings() {
         ))}
       </div>
       {cur === 'account' && user && <Account user={user} />}
+      {cur === 'voice' && <VoiceId />}
+      {cur === 'mic' && <Panel title="Microphone check" sub="Why dictation can or can’t hear you, and how to fix it"><MicCheck /></Panel>}
       {cur === 'users' && <Users me={user?.id} />}
       {cur === 'ai' && <OfflineAI />}
       {cur === 'ready' && <Readiness />}
@@ -132,7 +144,7 @@ function Users({ me }: { me?: string }) {
                       <span className="font-medium">{u.name}</span><span className="text-faint font-mono text-[12px]">{u.id}</span>
                       {u.id === me && <span className="chip bg-raise text-dim">You</span>}
                     </div></td>
-                    <td className="text-dim">{ROLE[u.role]}</td>
+                    <td className="text-dim">{ROLE[u.role]}{u.role === 'ed' && <div className="text-[12px] text-faint">{u.hospital || <span className="text-warn">no hospital: sees nobody</span>}</div>}</td>
                     <td>{u.pin_default ? <span className="chip text-warn bg-warn/10">Demo PIN</span> : <span className="chip text-hr bg-hr/10">Own PIN</span>}{u.locked && <span className="chip text-alarm bg-alarm/10 ml-1">Locked</span>}</td>
                     <td className="text-dim">{u.active ? ago(u.last_seen) : 'Disabled'}</td>
                     <td className="px-4"><div className="flex justify-end gap-1.5">
@@ -154,9 +166,9 @@ function Users({ me }: { me?: string }) {
 
 function AddUser({ open, onClose, onDone }: { open: boolean; onClose: () => void; onDone: () => void }) {
   const toast = useToast()
-  const [f, setF] = useState({ id: '', name: '', role: 'emt', pin: '' })
+  const [f, setF] = useState({ id: '', name: '', role: 'emt', pin: '', hospital: '' })
   const [err, setErr] = useState(''); const [busy, setBusy] = useState(false)
-  useEffect(() => { if (open) { setF({ id: '', name: '', role: 'emt', pin: '' }); setErr('') } }, [open])
+  useEffect(() => { if (open) { setF({ id: '', name: '', role: 'emt', pin: '', hospital: '' }); setErr('') } }, [open])
   const submit = async (e: React.FormEvent) => {
     e.preventDefault(); setBusy(true); setErr('')
     try { await api.adminCreate(f); toast('ok', `${f.name} can now sign in`); onDone() } catch (e: any) { setErr(e.message) } finally { setBusy(false) }
@@ -174,11 +186,17 @@ function AddUser({ open, onClose, onDone }: { open: boolean; onClose: () => void
           <input className="input mt-1 h-10" value={f.name} onChange={e => setF({ ...f, name: e.target.value })} placeholder="EMT-22 K. Shetty" autoFocus /></label>
         <label className="block"><span className="text-[13px] text-dim">User ID</span>
           <input className="input mt-1 h-10 font-mono" value={f.id} onChange={e => setF({ ...f, id: e.target.value.toLowerCase().replace(/[^a-z0-9_.-]/g, '') })} placeholder="emt22" /></label>
+        {f.role === 'ed' && (
+          <label className="block"><span className="text-[13px] text-dim">Hospital (they only see patients coming here)</span>
+            <select className="input mt-1 h-10" value={f.hospital} onChange={e => setF({ ...f, hospital: e.target.value })}>
+              <option value="">Choose…</option>{HOSPITALS.map(h => <option key={h}>{h}</option>)}
+            </select></label>
+        )}
         <PinField label="Starting PIN (they can change it later)" value={f.pin} onChange={pin => setF({ ...f, pin })} />
         {err && <p className="text-[13px] text-alarm" role="alert">{err}</p>}
         <div className="flex justify-end gap-2 pt-1">
           <button type="button" className="btn-ghost h-10" onClick={onClose}>Cancel</button>
-          <button className="btn-pri h-10" disabled={busy || !f.id || !f.name || f.pin.length < 4}>{busy ? <Spinner /> : <UserPlus size={15} />}Add user</button>
+          <button className="btn-pri h-10" disabled={busy || !f.id || !f.name || f.pin.length < 4 || (f.role === 'ed' && !f.hospital)}>{busy ? <Spinner /> : <UserPlus size={15} />}Add user</button>
         </div>
       </form>
     </Modal>

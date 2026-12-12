@@ -9,6 +9,7 @@ import { api, download, ROUTE_LABEL, VITAL_COLOR, VITAL_LABEL } from '../lib/api
 import { Destinations, PatientIdentity, MedicoLegal, Refusal, AccessLog } from '../components/Field'
 import { chartTheme, Empty, FlagLine, Hash, JsonView, Modal, Numeric, Panel, Spinner, Status, Triage, useFetch, useToast } from '../components/ui'
 import { EcgTrace } from '../components/Ecg'
+import { HistoryChips } from './Capture'
 
 const STEPS = [
   ['call_received', 'Call received'], ['at_scene', 'At scene'], ['patient_contact', 'Patient contact'],
@@ -105,6 +106,8 @@ export default function IncidentDetail() {
         <div className="col-span-12 xl:col-span-7"><Destinations inc={inc} onChange={reload} /></div>
         <div className="col-span-12 xl:col-span-5"><PatientIdentity inc={inc} onChange={reload} /></div>
       </div>
+
+      <MedicalHistory inc={inc} onChange={reload} />
 
       <div className="grid grid-cols-12 gap-4">
         <div className="col-span-12 xl:col-span-6"><MedicoLegal inc={inc} onChange={reload} /></div>
@@ -320,5 +323,52 @@ function AmendModal({ edit, onClose, onDone }: { edit: { e: any; mode: 'amend' |
         <button className={mode === 'void' ? 'btn-danger' : 'btn-pri'} disabled={!reason.trim() || busy} onClick={save}>{mode === 'void' ? 'Void and sign' : 'Sign amendment'}</button>
       </div>
     </Modal>
+  )
+}
+
+
+/** Past history, regular medicines and medicines taken before arrival. Filled from every dictation and Copilot
+ *  message; anything said outside a record can be noted here. Every change is a signed ledger block. */
+function MedicalHistory({ inc, onChange }: { inc: any; onChange: () => void }) {
+  const { can } = useAuth()
+  const toast = useToast()
+  const [text, setText] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [rm, setRm] = useState<string | null>(null)
+  const [reason, setReason] = useState('')
+  const h = inc.patient?.history
+  const items: string[] = h ? [...(h.conditions || []), ...(h.medications || []), ...(h.pre_arrival || []), ...(h.procedures || []), ...(h.negatives || [])].map((x: any) => x.name).concat(h.social || []) : []
+  const add = async () => {
+    setBusy(true)
+    try { const r: any = await api.addHistory(inc.id, text); toast('ok', `Noted in block #${r.block}: ${r.summary}`); setText(''); onChange() }
+    catch (e: any) { toast('err', e.message) } finally { setBusy(false) }
+  }
+  const remove = async () => {
+    if (!rm) return
+    setBusy(true)
+    try { const r: any = await api.addHistory(inc.id, '', [rm], reason); toast('ok', `Removed ${rm} · block #${r.block}`); setRm(null); setReason(''); onChange() }
+    catch (e: any) { toast('err', e.message) } finally { setBusy(false) }
+  }
+  return (
+    <Panel title="Medical history" sub="Known conditions, regular medicines, medicines taken before arrival, past procedures. Checked against every drug given.">
+      <HistoryChips h={h} empty="Nothing recorded yet. Ask: past illnesses, regular medicines, anything taken today, allergies." />
+      {can('capture') && (
+        <div className="mt-3 flex flex-col sm:flex-row gap-2">
+          <input className="input flex-1" value={text} onChange={e => setText(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && text.trim()) add() }}
+            placeholder="e.g. known diabetic on metformin 500 bd, h/o asthma, took ecosprin 300 mg at home, not hypertensive" aria-label="Add medical history" />
+          <button className="btn-sec shrink-0" disabled={busy || !text.trim()} onClick={add}><History size={15} />Note history</button>
+          {items.length > 0 && <button className="btn-ghost shrink-0" onClick={() => setRm(items[0])}><XCircle size={15} />Correct…</button>}
+        </div>
+      )}
+      <Modal open={!!rm} onClose={() => setRm(null)} title="Remove a history item">
+        <div className="space-y-3">
+          <select className="input" value={rm || ''} onChange={e => setRm(e.target.value)}>{items.map(i => <option key={i}>{i}</option>)}</select>
+          <input className="input" value={reason} onChange={e => setReason(e.target.value)} placeholder="Why (e.g. relative corrected it, mis-heard)" />
+          <p className="text-[12px] text-faint">The removal and its reason are signed into the audit ledger; the original statement stays in the record.</p>
+          <div className="flex justify-end gap-2"><button className="btn-ghost" onClick={() => setRm(null)}>Cancel</button>
+            <button className="btn-danger" disabled={busy || !reason.trim()} onClick={remove}>Remove</button></div>
+        </div>
+      </Modal>
+    </Panel>
   )
 }

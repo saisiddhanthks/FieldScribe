@@ -8,7 +8,6 @@ Indian brands, which measurably helps on mis-heard terms like "ecosprin".
 from __future__ import annotations
 
 import os
-import tempfile
 import threading
 import time
 
@@ -17,6 +16,10 @@ from .nlp import lexicon as L
 MODEL_NAME = os.environ.get("FIELDSCRIBE_ASR_MODEL", "small")     # tiny | base | small | medium | path
 COMPUTE = os.environ.get("FIELDSCRIBE_ASR_COMPUTE", "int8")
 DEVICE = os.environ.get("FIELDSCRIBE_ASR_DEVICE", "cpu")
+# Light decoding: beam 3 keeps nearly all of beam-5 accuracy on short clinical dictation at ~60% of the CPU time;
+# threads are capped so the rest of the app stays responsive on a 4-core laptop.
+BEAM = int(os.environ.get("FIELDSCRIBE_ASR_BEAM", "3"))
+THREADS = int(os.environ.get("FIELDSCRIBE_ASR_THREADS", str(max(1, min(4, (os.cpu_count() or 2) - 1)))))
 
 _model = None
 _lock = threading.Lock()
@@ -45,8 +48,9 @@ LANGS = {"en": "English", "hi": "Hindi + English", "kn": "Kannada + English", "a
 
 
 def status() -> dict:
-    return {"available": AVAILABLE, "loaded": _model is not None, "model": MODEL_NAME, "compute_type": COMPUTE,
-            "device": DEVICE, "error": _error, "engine": "faster-whisper (CTranslate2)" if AVAILABLE else None}
+    return {"available": AVAILABLE, "loaded": _model is not None, "model": os.path.basename(str(MODEL_NAME).rstrip("/\\")) or MODEL_NAME,
+            "compute_type": COMPUTE, "device": DEVICE, "beam": BEAM, "threads": THREADS, "error": _error,
+            "engine": "faster-whisper (CTranslate2)" if AVAILABLE else None}
 
 
 def _load():
@@ -55,7 +59,7 @@ def _load():
         if _model is None:
             from faster_whisper import WhisperModel
             try:
-                _model = WhisperModel(MODEL_NAME, device=DEVICE, compute_type=COMPUTE)
+                _model = WhisperModel(MODEL_NAME, device=DEVICE, compute_type=COMPUTE, cpu_threads=THREADS)
                 _error = None
             except Exception as e:  # pragma: no cover
                 _error = str(e)
@@ -84,33 +88,32 @@ def decode_audio(path: str, sr: int = 16000):
 
 
 def transcribe(data: bytes, suffix: str = ".webm", language: str | None = "en") -> dict:
+    """Bytes of any browser recording -> transcript."""
     if not AVAILABLE:
         raise RuntimeError("faster-whisper is not installed. Run: pip install faster-whisper  (see README > Offline ASR)")
+    from .voiceid import decode
+    return transcribe_audio(decode(data, suffix), language)
+
+
+def transcribe_audio(audio, language: str | None = "en") -> dict:
+    """16 kHz mono float32 -> transcript, segments and timing."""
+    if not AVAILABLE:
+        raise RuntimeError("faster-whisper is not installed. Run: pip install faster-whisper  (see README > Offline ASR)")
+    t0 = time.perf_counter()
+    base = {"model": status()["model"], "compute_type": COMPUTE}
+    if audio.size < 1600:  # < 0.1 s
+        return {"text": "", "segments": [], "language": language, "language_probability": 0, "audio_seconds": round(audio.size / 16000, 2),
+                "elapsed_seconds": 0, "rtf": None, **base}
     model = _load()
-    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as f:
-        f.write(data)
-        path = f.name
-    try:
-        t0 = time.perf_counter()
-        audio = decode_audio(path)
-        if audio.size < 1600:  # < 0.1 s
-            return {"text": "", "segments": [], "language": language, "language_probability": 0, "audio_seconds": round(audio.size / 16000, 2),
-                    "elapsed_seconds": 0, "rtf": None, "model": MODEL_NAME, "compute_type": COMPUTE}
-        segments, info = model.transcribe(audio, language=language, vad_filter=True, beam_size=5,
-                                          initial_prompt=PROMPTS.get(language or "en", PROMPT), condition_on_previous_text=False)
-        segs = [{"start": round(s.start, 2), "end": round(s.end, 2), "text": s.text.strip(),
-                 "avg_logprob": round(s.avg_logprob, 3), "no_speech_prob": round(s.no_speech_prob, 3)} for s in segments]
-        elapsed = time.perf_counter() - t0
-        text = " ".join(s["text"] for s in segs).strip()
-        dur = getattr(info, "duration", 0) or 0
-        return {"text": text, "segments": segs, "language": info.language, "language_probability": round(info.language_probability, 3),
-                "audio_seconds": round(dur, 2), "elapsed_seconds": round(elapsed, 2),
-                "rtf": round(elapsed / dur, 3) if dur else None, "model": MODEL_NAME, "compute_type": COMPUTE}
-    finally:
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
+    segments, info = model.transcribe(audio, language=language, vad_filter=True, beam_size=BEAM,
+                                      initial_prompt=PROMPTS.get(language or "en", PROMPT), condition_on_previous_text=False)
+    segs = [{"start": round(s.start, 2), "end": round(s.end, 2), "text": s.text.strip(),
+             "avg_logprob": round(s.avg_logprob, 3), "no_speech_prob": round(s.no_speech_prob, 3)} for s in segments]
+    elapsed = time.perf_counter() - t0
+    text = " ".join(s["text"] for s in segs).strip()
+    dur = getattr(info, "duration", 0) or audio.size / 16000
+    return {"text": text, "segments": segs, "language": info.language, "language_probability": round(info.language_probability, 3),
+            "audio_seconds": round(dur, 2), "elapsed_seconds": round(elapsed, 2), "rtf": round(elapsed / dur, 3) if dur else None, **base}
 
 
 def wer(ref: str, hyp: str) -> dict:

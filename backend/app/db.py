@@ -89,6 +89,7 @@ MIGRATIONS = [
     ("users", "pin_default", "INTEGER DEFAULT 1"), ("users", "pin_changed_at", "TEXT"),
     ("entries", "amends", "TEXT"), ("entries", "superseded_by", "TEXT"), ("entries", "change_reason", "TEXT"),
     ("entries", "changed_by", "TEXT"), ("entries", "changed_at", "TEXT"),
+    ("users", "hospital", "TEXT"), ("incidents", "team", "TEXT"), ("ledger", "hv", "INTEGER"),
 ]
 
 

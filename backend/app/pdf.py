@@ -99,6 +99,9 @@ def render(inc: dict, entries: list[dict], vitals: list[dict], alerts: list[dict
     story.append(Paragraph(f"<b>Allergies:</b> <font color='{'#c0392b' if pat.get('allergies') else '#0b0f14'}'>{allergy}</font>"
                            + (" &nbsp; · &nbsp; <b>Medico-legal case</b>" if pat.get("medico_legal") else "")
                            + (" &nbsp; · &nbsp; <b>Refusal noted</b>" if pat.get("refusal_noted") else ""), S["body"]))
+    from .nlp import history as HX
+    hx_line = HX.summary(pat.get("history"))
+    story.append(Paragraph(f"<b>Medical history:</b> {hx_line or 'Not recorded'}", S["body"]))
     lg = inc.get("legal") or {}
     ident = []
     if pat.get("abha"):

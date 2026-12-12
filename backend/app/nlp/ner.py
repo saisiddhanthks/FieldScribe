@@ -740,17 +740,26 @@ def _fset(f, v):
         f.value = v
 
 
-def extract(text: str, history: list[dict] | None = None, use_model: bool | None = None, indic_layer: bool = True) -> dict:
+def extract(text: str, history: list[dict] | None = None, use_model: bool | None = None, indic_layer: bool = True,
+            patient: dict | None = None) -> dict:
+    """history: care already logged on this incident (duplicate checks). patient: the incident's stored patient record
+    (allergies and medical history said earlier in the call also drive the safety review)."""
     from . import indic
+    from . import history as HX
     mix = indic.to_english(text) if indic_layer else {"text": text, "mixed": False, "script": "latin", "replaced": []}          # Hindi / Kannada (any script) → English clinical text; plain English passes through
     t = normalise(mix["text"])
+    hx = HX.extract(t)
+    hx_spans = hx.pop("spans")
     drugs = _find_drugs(t)
+    # home medicines and medicines taken before arrival are history, not care the crew gave
+    drugs = [d for d in drugs if not any(d["start"] < b and a < d["end"] for a, b in hx_spans)]
     drug_spans = [(d["start"], d["end"]) for d in drugs]
     procs = _find_procedures(t, drug_spans)
     entities: list[Entity] = []
     all_starts = sorted([d["start"] for d in drugs] + [p["start"] for p in procs])
     model_spans = _tner.predict(t) if (_tner.available() if use_model is None else (use_model and _tner.available())) else []
     drugs, procs = _merge_model(t, drugs, procs, model_spans)
+    drugs = [d for d in drugs if not any(d["start"] < b and a < d["end"] for a, b in hx_spans)]
     drugs = [d for d in drugs if not re.search(r"(allerg(?:ic|y|ies)\s*(?:to|:)?\s*(?:[a-z]+\s*(?:,|and|/)\s*)*)$", t[max(0, d["start"] - 40):d["start"]])]
     all_starts = sorted([d["start"] for d in drugs] + [p["start"] for p in procs])
     # a route-like procedure straight after a drug ("salbutamol nebulisation 5 mg") belongs to that drug's phrase
@@ -770,9 +779,24 @@ def extract(text: str, history: list[dict] | None = None, use_model: bool | None
         if df and rf and _fval(df) == "Oxygen" and _fval(rf) == "TOP":
             _fset(rf, "INH")
     ctx = _extract_context(t)
+    if not HX.empty(hx):
+        ctx["history"] = hx
     vitals = _extract_vitals(t)
     workflow = _extract_workflow(t)
-    alerts = safety_review(entities, ctx, vitals, history)
+    stored = patient or {}
+    safety_ctx = dict(ctx)
+    if stored.get("allergies"):
+        safety_ctx["allergies"] = sorted(set(ctx.get("allergies", [])) | {str(a).lower() for a in stored["allergies"]})
+        safety_ctx.setdefault("allergies_status", "documented")
+    elif stored.get("allergies_status") and not ctx.get("allergies_status"):
+        safety_ctx["allergies_status"] = stored["allergies_status"]
+    for k in ("age", "weight_kg", "sex"):
+        if k not in safety_ctx and stored.get(k) is not None:
+            safety_ctx[k] = stored[k]
+    if stored.get("chief_complaints"):
+        safety_ctx["chief_complaints"] = sorted(set(ctx.get("chief_complaints", [])) | set(stored["chief_complaints"]))
+    alerts = safety_review(entities, safety_ctx, vitals, history)
+    alerts += HX.safety(HX.merge(stored.get("history"), hx), entities, safety_ctx, vitals)
     abcde = _abcde(t)
     return {
         "input": text,

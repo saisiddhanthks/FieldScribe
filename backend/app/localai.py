@@ -28,9 +28,11 @@ def api() -> str:
 
 # Ordered best → lightest. Sizes are Ollama's download sizes (q4).
 CATALOG = [
-    {"name": "qwen2.5:7b", "size_gb": 4.7, "min_ram_gb": 14, "label": "Qwen 2.5 · 7B", "note": "Best answers and tool use. Needs 16 GB RAM."},
-    {"name": "qwen2.5:3b", "size_gb": 1.9, "min_ram_gb": 7, "label": "Qwen 2.5 · 3B", "note": "Good balance for 8 GB laptops."},
-    {"name": "qwen2.5:1.5b", "size_gb": 1.0, "min_ram_gb": 0, "label": "Qwen 2.5 · 1.5B", "note": "Lightest. Simple guidance and logging."},
+    # Light by default: the Copilot's built-in query planner breaks complex questions into simple tool calls,
+    # so a small model only has to phrase the answer. 7B is offered but never picked automatically.
+    {"name": "qwen2.5:3b", "size_gb": 1.9, "min_ram_gb": 15, "label": "Qwen 2.5 · 3B", "note": "Recommended on 16 GB laptops. Better wording, still light."},
+    {"name": "qwen2.5:1.5b", "size_gb": 1.0, "min_ram_gb": 0, "label": "Qwen 2.5 · 1.5B", "note": "Default. About 1 GB, quick on any laptop."},
+    {"name": "qwen2.5:7b", "size_gb": 4.7, "min_ram_gb": 999, "label": "Qwen 2.5 · 7B", "note": "Heavy (4.7 GB, 16 GB RAM). Only if you need it."},
 ]
 
 

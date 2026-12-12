@@ -73,14 +73,104 @@ def app_browser() -> str | None:
     return shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser") or shutil.which("microsoft-edge")
 
 
-def open_window() -> subprocess.Popen | None:
+def _webkit_now() -> str:
+    """Chromium stores times as microseconds since 1601-01-01."""
+    return str(int((time.time() + 11644473600) * 1_000_000))
+
+
+def grant_microphone(profile: Path, port: int = PORT) -> bool:
+    """Allow the microphone for FieldScribe's own origins in its private app-window profile.
+
+    Why: the app window has no address bar, so a permission prompt that was dismissed (or blocked after a few
+    dismissals - Chromium's "embargo") can never be reset by the crew, and dictation silently stops working. The
+    profile is FieldScribe's own (--user-data-dir), it only ever opens 127.0.0.1, and only these origins get the mic.
+    Safe to run every start; it never touches the person's normal browser profile."""
+    import json
+    pref = profile / "Default" / "Preferences"
+    try:
+        data = json.loads(pref.read_text(encoding="utf-8")) if pref.exists() else {}
+    except Exception:
+        data = {}
+    origins = [f"http://127.0.0.1:{port}", f"http://localhost:{port}"]
+    prof = data.setdefault("profile", {})
+    cs = prof.setdefault("content_settings", {})
+    exc = cs.setdefault("exceptions", {})
+    mic = exc.setdefault("media_stream_mic", {})
+    changed = False
+    for o in origins:
+        key = f"{o},*"
+        if mic.get(key, {}).get("setting") != 1:
+            mic[key] = {"last_modified": _webkit_now(), "setting": 1}
+            changed = True
+        # lift any embargo left by earlier dismissed prompts
+        for blk in ("permission_autoblocking_data", "permission_actions"):
+            store = exc.get(blk)
+            if isinstance(store, dict):
+                for k in [k for k in store if k.startswith(o)]:
+                    store.pop(k, None)
+                    changed = True
+    if not changed and pref.exists():
+        return True
+    try:
+        pref.parent.mkdir(parents=True, exist_ok=True)
+        tmp = pref.with_suffix(".fs-tmp")
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        os.replace(tmp, pref)
+        return True
+    except Exception:
+        return False
+
+
+def windows_mic_blocked() -> str | None:
+    """Windows privacy switches that silently block every desktop app's microphone (Chrome then reports
+    'Permission denied' without ever asking). Returns which switch is off, or None."""
+    if not WIN:
+        return None
+    try:
+        import winreg
+        base = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
+        for hive, label in ((winreg.HKEY_LOCAL_MACHINE, "Microphone access (for this device)"),
+                            (winreg.HKEY_CURRENT_USER, "Let apps access your microphone")):
+            try:
+                with winreg.OpenKey(hive, base) as k:
+                    if winreg.QueryValueEx(k, "Value")[0] == "Deny":
+                        return label
+            except OSError:
+                pass
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, base + r"\NonPackaged") as k:
+                if winreg.QueryValueEx(k, "Value")[0] == "Deny":
+                    return "Let desktop apps access your microphone"
+        except OSError:
+            pass
+    except Exception:
+        return None
+    return None
+
+
+def open_window(grant: bool = True) -> subprocess.Popen | None:
     b = app_browser()
     if not b:
         webbrowser.open(URL)
         return None
-    return subprocess.Popen([b, f"--app={URL}", f"--user-data-dir={STATE / 'window'}", "--window-size=1440,900",
-                             "--no-first-run", "--no-default-browser-check", "--disable-features=Translate"],
+    profile = STATE / "window"
+    if grant and not _profile_in_use(profile):
+        grant_microphone(profile)          # only while the profile is closed, or the browser would overwrite it
+    return subprocess.Popen([b, f"--app={URL}", f"--user-data-dir={profile}", "--window-size=1440,900",
+                             "--no-first-run", "--no-default-browser-check", "--disable-features=Translate",
+                             "--autoplay-policy=no-user-gesture-required"],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _profile_in_use(profile: Path) -> bool:
+    """A running Chromium holds its profile lock (Windows: 'lockfile' open; macOS/Linux: 'SingletonLock' symlink)."""
+    lf = profile / "lockfile"
+    if lf.exists():
+        try:
+            lf.unlink()                    # succeeds only when no browser has it open
+        except OSError:
+            return True
+    return (profile / "SingletonLock").is_symlink() or (profile / "SingletonLock").exists()
 
 
 def splash_and_wait(backend: subprocess.Popen) -> bool:
@@ -135,7 +225,7 @@ def splash_and_wait(backend: subprocess.Popen) -> bool:
 
 def main() -> None:
     if up():                                   # already running: just open a window
-        open_window()
+        open_window(grant=False)
         return
     backend = start_backend()
     if not splash_and_wait(backend):

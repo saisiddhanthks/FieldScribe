@@ -29,11 +29,14 @@ def _row_incident(r: dict) -> dict:
     r["patient"] = db.jload(r.get("patient"), {})
     r["workflow"] = db.jload(r.get("workflow"), {})
     r["legal"] = db.jload(r.get("legal"), {}) if r.get("legal") else {}
+    r["team"] = db.jload(r.get("team"), [])
     return r
 
 
 def list_incidents(status: str | None = None) -> list[dict]:
+    from . import auth
     rows = db.q("SELECT * FROM incidents " + ("WHERE status=? " if status else "") + "ORDER BY created_at DESC", (status,) if status else ())
+    rows = [r for r in rows if auth.sees(r)]          # per-user scope (crew: own, ED: own hospital, supervisor: all)
     out = []
     counts = {r["incident_id"]: r for r in db.q(
         "SELECT incident_id, SUM(kind='medication' AND status!='withheld') meds, SUM(kind='procedure') procs, "
@@ -81,6 +84,66 @@ def entries(iid: str, history: bool = False) -> list[dict]:
     return out
 
 
+def patient_for(iid: str | None) -> dict:
+    """The incident's stored patient record (allergies, age, medical history) for the safety review."""
+    if not iid:
+        return {}
+    r = db.q1("SELECT patient FROM incidents WHERE id=?", (iid,))
+    return db.jload(r["patient"], {}) if r else {}
+
+
+def merge_patient(pat: dict, new: dict) -> dict:
+    from .nlp import history as HX
+    pat = dict(pat or {})
+    for k, v in (new or {}).items():
+        if k == "allergies":
+            pat["allergies"] = sorted(set(pat.get("allergies", [])) | set(v))
+        elif k == "chief_complaints":
+            pat["chief_complaints"] = sorted(set(pat.get("chief_complaints", [])) | set(v))
+        elif k == "history":
+            merged = HX.merge(pat.get("history"), v)
+            if merged:
+                pat["history"] = merged
+        elif v is not None:
+            pat[k] = v
+    return pat
+
+
+def add_history(iid: str, statement: str, by: str, remove: list[str] | None = None, reason: str | None = None) -> dict:
+    """Note medical history said outside a signed record (or correct it). Sealed in the audit chain."""
+    from .nlp import history as HX
+    from .nlp.ner import normalise
+    inc = db.q1("SELECT * FROM incidents WHERE id=?", (iid,))
+    if not inc:
+        raise KeyError(iid)
+    pat = db.jload(inc["patient"], {})
+    hx = HX.extract(normalise(statement or "")) if (statement or "").strip() else {}
+    hx.pop("spans", None)
+    removed = []
+    if remove:
+        if not (reason or "").strip():
+            raise ValueError("Say why the history item is being removed")
+        h = dict(pat.get("history") or {})
+        for k in ("conditions", "negatives", "medications", "pre_arrival", "procedures"):
+            keep = [i for i in h.get(k, []) if i["name"] not in remove]
+            removed += [i["name"] for i in h.get(k, []) if i["name"] in remove]
+            h[k] = keep
+        h["social"] = [x for x in h.get("social", []) if x not in remove]
+        removed += [x for x in (pat.get("history") or {}).get("social", []) if x in remove]
+        pat["history"] = {k: v for k, v in h.items() if v}
+    if HX.empty(hx) and not removed:
+        raise ValueError("No medical history recognised. Say it like: known diabetic on metformin, h/o asthma, took aspirin at home")
+    if not HX.empty(hx):
+        pat = merge_patient(pat, {"history": hx})
+    t = now().isoformat(timespec="seconds")
+    with db.tx() as c:
+        c.execute("UPDATE incidents SET patient=?, updated_at=?, version=version+1 WHERE id=?", (json.dumps(pat), t, iid))
+        blk = audit.append("HISTORY_NOTED", iid, {"statement_sha256": audit.sha256((statement or "").encode()), "added": hx if not HX.empty(hx) else {},
+                                                  "removed": removed, "reason": (reason or "").strip() or None, "by": by}, by, ts=t, con=c)
+        _enqueue(c, "history", iid, iid, {"history": pat.get("history"), "removed": removed}, now())
+    return {"history": pat.get("history") or {}, "summary": HX.summary(pat.get("history")), "block": blk["seq"], "added": hx, "removed": removed}
+
+
 def history_for(iid: str | None) -> list[dict]:
     if not iid:
         return []
@@ -98,6 +161,7 @@ def create_incident(data: dict, ts: datetime | None = None) -> dict:
            "patient": json.dumps(data.get("patient") or {}), "workflow": json.dumps(data.get("workflow") or {}),
            "lat": data.get("lat"), "lng": data.get("lng"), "place": data.get("place"),
            "destination": data.get("destination"), "eta_min": data.get("eta_min"),
+           "team": json.dumps(data.get("team") or []),
            "created_at": t.isoformat(timespec="seconds"), "updated_at": t.isoformat(timespec="seconds"), "version": 1}
     with db.tx() as c:
         c.execute(f"INSERT INTO incidents({','.join(row)}) VALUES({','.join('?' * len(row))})", tuple(row.values()))
@@ -171,6 +235,8 @@ def sign_record(iid: str, body: dict, ts: datetime | None = None) -> dict:
         "vitals": [{"name": v["name"], "value": v["value"], "time": v.get("time") or t.astimezone().strftime("%H:%M")} for v in vitals],
         "acknowledged_alerts": sorted({a["code"] for a in body.get("alerts", []) if a.get("level") in ("critical", "warning")}),
     }
+    if (body.get("patient") or {}).get("history"):
+        ledger_payload["medical_history"] = body["patient"]["history"]          # sealed with the record
     with db.tx() as c:
         blk = audit.append("RECORD_SIGNED", iid, ledger_payload, signer, ts=tiso, con=c)
         c.execute("INSERT INTO records(id,incident_id,source,asr_text,final_text,extraction,capture_ms,asr_meta,signer,created_at,ledger_seq)"
@@ -188,14 +254,7 @@ def sign_record(iid: str, body: dict, ts: datetime | None = None) -> dict:
             v = {**v, "time": v.get("time") or cap_time}
             c.execute("INSERT INTO vitals(incident_id,record_id,name,value,unit,time,created_at) VALUES(?,?,?,?,?,?,?)",
                       (iid, rid, v["name"], json.dumps(v["value"]), v.get("unit"), v.get("time"), tiso))
-        pat = db.jload(inc["patient"], {})
-        for k, v in (body.get("patient") or {}).items():
-            if k == "allergies":
-                pat["allergies"] = sorted(set(pat.get("allergies", [])) | set(v))
-            elif k == "chief_complaints":
-                pat["chief_complaints"] = sorted(set(pat.get("chief_complaints", [])) | set(v))
-            elif v is not None:
-                pat[k] = v
+        pat = merge_patient(db.jload(inc["patient"], {}), body.get("patient") or {})
         wf = db.jload(inc["workflow"], {})
         wf.update({k: v for k, v in (body.get("workflow") or {}).items() if v})
         complaint = inc["complaint"] or (pat.get("chief_complaints") or [None])[0]

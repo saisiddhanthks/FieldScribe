@@ -5,6 +5,18 @@ Team RCB · Virtusa hackathon · Stage 2 working prototype
 
 An EMT dictates on scene ("gave ecosprin 300 mg chewed at 10:42, RL 500 ml iv…"). FieldScribe transcribes it on the device, extracts every drug, dose, unit, route, time, procedure and vital, runs protocol safety checks, and lets the EMT confirm and sign. The record is appended to a hash-chained, Ed25519-signed audit ledger and exported as a FHIR R4 bundle and an ATMIST handover PDF, all with no network. When signal returns, the outbox syncs to the ED hub.
 
+### What's new in v2.0
+
+| | |
+|---|---|
+| **A panel per role, enforced on the server** | Crew land on *My shift* and see only patients they crew. ED doctors land on *Inbound to <their hospital>* and see only patients coming there. The supervisor gets the whole fleet. Another crew's record answers 404, and ledger blocks of patients outside your scope show hashes only. |
+| **Voice ID: dictation that listens only to your crew** | Each EMT enrols once (three phrases, ~20 s). In a crowd, bystanders, relatives and the radio are dropped *before* Whisper hears them, and the screen shows who spoke when. Voice "confirm" for signing only accepts the signer's own voice. |
+| **Medical history is always noted** | Known conditions, regular medicines, medicines taken before arrival, past procedures, pregnancy and pertinent negatives are pulled from every dictation and Copilot message, sealed in the ledger, shown to the ED, exported as FHIR `Condition` / `MedicationStatement`, and checked against every drug given (nitrate after sildenafil, aspirin already taken at home, NSAID in asthma, trauma on warfarin…). Home medicines are never logged as care given. |
+| **Complex Copilot questions** | One message can hold care done, history, a dose question, "which hospital" and "when do I recheck". A planner splits it into jobs, logs only what was *done* (never a question), and answers every part in order, even with no AI model at all. |
+| **Hash-chain drill that proves something** | Five attacks (edit a dose, edit and re-hash, change the signer, delete a block, cut the tail), each caught by a different check, plus "Re-check in this browser" which re-verifies every SHA-256 hash and Ed25519 signature with WebCrypto, without trusting the server. |
+| **Microphone works in the desktop window** | The launcher allows the microphone for FieldScribe's own app window (and clears blocks left by dismissed prompts); Settings → Microphone explains any remaining Windows privacy block and opens the right Windows page. Audio is recorded as raw PCM, so no browser codec issues. |
+| **Lighter models** | Whisper `small` int8 by default (`base` on small laptops), beam 3; local AI `qwen2.5:1.5b` (3B on 16 GB); the voice-ID model is 2.6 MB and runs in numpy. Nothing above ~1 GB is downloaded unless you ask. |
+
 ---
 
 ## 0. Install as a desktop app (Windows 10/11, one click)
@@ -14,7 +26,7 @@ There are two downloads. Both run the same app and keep every record signed, enc
 | | **FieldScribe Lite** | **FieldScribe Full** |
 |---|---|---|
 | For | older or 4–8 GB laptops, quick demos, slow internet | the complete experience |
-| Speech (offline Whisper) | `base` (145 MB), clear English dictation | `large-v3-turbo` (1.6 GB), best for accents, Hindi and Kannada |
+| Speech (offline Whisper) | `base` (145 MB), clear English dictation | `small` int8 (~480 MB on disk, ~250 MB in memory), Hindi and Kannada too |
 | Copilot | Gemini online, built-in protocol engine offline | + **local AI (Ollama)** that works fully offline |
 | ED hub | built-in hub | + PostgreSQL driver |
 | Download / installed | ~0.3 GB / ~0.6 GB | ~3–7 GB / ~5–8 GB |
@@ -32,12 +44,12 @@ The installer (`installer/install.ps1`) does everything, and it's safe to run ag
 | App | copies FieldScribe to `%LOCALAPPDATA%\Programs\FieldScribe`, keeping an existing setup's records, keys and models |
 | Python | uses Python 3.11–3.13 if present, otherwise installs 3.11 for this user (no admin) |
 | Packages | private environment with SQLCipher, faster-whisper and the PostgreSQL driver |
-| Offline AI | installs **Ollama** and downloads a Qwen 2.5 model sized to the laptop: 7B at ≥14 GB RAM, 3B at ≥7 GB, 1.5B below that |
-| Speech | Whisper `large-v3-turbo` at ≥8 GB RAM, `small` below that |
+| Offline AI | installs **Ollama** and downloads a light Qwen 2.5 model: 1.5B (~1 GB) by default, 3B (~1.9 GB) at ≥15 GB RAM. 7B only with `-AIModel qwen2.5:7b` |
+| Speech | Whisper `small` at ≥6 GB RAM, `base` below that. `-Speech large-v3-turbo` if you want the heavy model |
 | Map | Bengaluru roads for offline routing |
 | Shortcuts | **FieldScribe** on the Desktop and Start menu, plus tablet mode and Uninstall |
 
-It downloads about 3–7 GB the first time. After that, everything (records, speech, Copilot AI, map) works with no internet. Options: `Install FieldScribe.bat -NoAI`, `-NoMap`, `-Speech small`, `-AIModel qwen2.5:1.5b`.
+It downloads about 1.5–2.5 GB the first time. After that, everything (records, speech, Copilot AI, map) works with no internet. Options: `Install FieldScribe.bat -NoAI`, `-NoMap`, `-Speech small`, `-AIModel qwen2.5:1.5b`.
 
 The **FieldScribe** icon starts the backend with no console window, shows a start-up screen, and opens FieldScribe in its own app window (Edge or Chrome app mode). Closing the window stops it. **Uninstall FieldScribe** (Start menu) first copies records and the encryption key to `Documents\FieldScribe backup`.
 
@@ -45,7 +57,7 @@ The **FieldScribe** icon starts the backend with no console window, shows a star
 
 **Settings → Offline AI** shows the engine and memory, recommends a model, downloads it with a progress bar, and runs a test question. FieldScribe starts Ollama itself when it opens and keeps the model loaded (30 min) so replies are quick. Copilot uses Ollama's native chat API with an 8k context window, so the protocol tools and instructions aren't cut off, and it calls the same tools as Gemini: find protocol, check medication, log care (always held for the crew's confirmation), handover draft, audit check.
 
-Provider order: Gemini when online → **local AI** in dead zones → the built-in protocol engine. Switch on *Always use the local AI* and patient details never leave the laptop for AI, even with signal. CPU speed varies: on a typical 8 GB laptop with the 3B model, expect replies in roughly 5–20 s. The 1.5B model is faster with simpler answers.
+Provider order: Gemini when online → **local AI** in dead zones → the built-in protocol engine. Switch on *Always use the local AI* and patient details never leave the laptop for AI, even with signal. CPU speed varies: on a typical 8 GB laptop with the 1.5B model, expect replies in a few seconds; the 3B model words answers better and is a little slower. With no model at all, the built-in engine still answers complex, multi-part questions.
 
 ## 1. Run it (Windows, simplest)
 
@@ -84,9 +96,30 @@ cd ..
 python run.py                   # picks up backend/models/small automatically
 ```
 
-**Most accurate option (recommended if the laptop has 8 GB RAM or more):** `python fetch_model.py large-v3-turbo` (~1.6 GB). It handles Indian-accented English and drug names noticeably better than `small`. If several models are downloaded, `run.py` picks the most accurate one automatically.
+**Model sizes.** `small` int8 is the default balance of accuracy and speed on a laptop CPU; `base` is the lite option. The clinical vocabulary prompt and the fuzzy drug lexicon recover most mis-heard drug names, so the large models add little for short dictations. `large-v3-turbo` (~1.6 GB) still works if you download it and set `FIELDSCRIBE_ASR_MODEL`; `run.py` prefers the lighter models when several are present.
 
-After that one download, the machine can stay in airplane mode. On the **Capture** page choose **Voice → Start dictation**, allow the microphone, speak, and press **Stop**. The first transcription loads the model (10–30 s). After that it runs at roughly real time on a laptop CPU.
+After that one download, the machine can stay in airplane mode. On the **Capture** page choose **Voice → Start dictation**, speak, and press **Stop**. The first transcription loads the model (10–30 s). After that it runs faster than real time on a laptop CPU.
+
+**If the microphone doesn't work in the desktop window:** start FieldScribe from its desktop icon (the launcher re-allows the microphone for its own window every time). If it is still blocked, **Settings → Microphone** shows why: usually Windows' *Privacy & security → Microphone* switches ("Let desktop apps access your microphone"). The button there opens that Windows page.
+
+### Voice ID: only the crew's voices (speaker lock)
+
+Like "Hey Siri" recognising its owner, FieldScribe can listen only to the people on the ambulance.
+
+1. Each EMT: **Settings → Voice ID**, read three phrases (~20 s). FieldScribe stores a 256-number voiceprint in the encrypted database, never the recording; the ledger records only its fingerprint.
+2. On **Capture**, *Voice lock* is on once you're enrolled. Add your crew partner as a chip if they dictate too.
+3. Dictate anywhere. Before Whisper runs, the recording is cut into 1.6 s windows, grouped by voice, and only the enrolled crew's stretches are kept. The strip under the recorder shows who spoke when, what was kept and what was dropped.
+4. With spoken read-back on, the "confirm" that signs a record must be in the signer's own voice: a bystander saying "yes" can't sign.
+
+How it works: the GE2E speaker encoder (3-layer LSTM, 256-d; weights from Resemblyzer, Apache-2.0) ported to plain numpy (2.6 MB, no PyTorch; output identical to the PyTorch model to 1e-6). Enrolment also prepares voiceprints for 20/15/10/5 dB crowd noise, and the decision is made per voice (all windows of one voice together), so the crew member nearest the microphone still stands out when the crowd lowers every score. Measured on a real two-person recording with four-voice crowd babble added: the other speaker was kept ≤7% of the time at every noise level; the enrolled speaker was kept 71% clean and about 50% at 10 dB crowd noise (turn edges are trimmed). Below ~5 dB the voices can't be told apart: nothing is dropped and the screen says so, so dictation is never silently lost. *Strict / Normal / Relaxed* moves the bar. These are lab numbers: measure it on your own crews' recordings before relying on it.
+
+### Medical history
+
+Say it the way you'd hand over: "known case of diabetes and hypertension on metformin 500 bd and telma 40, took ecosprin 300 at home, no h/o asthma, smoker". FieldScribe records conditions (SNOMED CT), regular medicines (with Indian brands), medicines taken before arrival (with time), past procedures (stent, CABG, dialysis…), pregnancy weeks and G/P, social history and pertinent negatives, and "no significant past history" when that is what was said.
+
+* Home medicines are **history, not care**: "on metformin 500 mg bd" is never logged as a dose given.
+* It is merged across the call, sealed in the signed record, shown on Capture, the incident, the ED handover, the PDF and in FHIR (`Condition`, `MedicationStatement`). Anything said outside a record can be noted (or corrected, with a reason) on the incident page; each change is a ledger block.
+* The safety review uses it: nitrates after sildenafil/tadalafil (critical), aspirin/clopidogrel already taken before arrival, beta-blockers or NSAIDs in asthma/COPD, trauma or antiplatelets on an anticoagulant, fluid boluses in heart failure or kidney disease, NSAIDs/tramadol in pregnancy, a known diabetic with altered consciousness and no GRBS.
 
 ### Hindi and Kannada dictation
 
@@ -104,11 +137,15 @@ Plain English passes through untouched. A text only counts as Hindi or Kannada w
 
 FieldScribe opens on a **sign-in screen**. Pick your name and enter your PIN. Demo PINs: **crew 1080**, **ED doctors 2020**, **supervisor 9090** (change them before any real use).
 
-| Role | Can do |
-|---|---|
-| Ambulance crew (EMT) | Capture, sign, amend, Copilot logging, sync |
-| ED doctor | Read everything, acknowledge handover, ask Copilot (read-only) |
-| Supervisor | Everything, including the tamper drill and demo reset |
+Each role gets its own panel, and the server enforces the same rules on every request (hidden buttons are not the protection):
+
+| Role | Lands on | Sees | Can do |
+|---|---|---|---|
+| Ambulance crew (EMT) | **My shift** | Only incidents they crew (plus the shared mass-casualty board) | Capture, sign, amend, Copilot logging, mass-casualty triage, voice ID, sync |
+| ED doctor | **Inbound to <hospital>** | Only patients coming to, or handed over at, their hospital (set per account; demo: Dr. Rao → Victoria, Dr. Menon → Jayadeva) | Acknowledge handover, read the record, ask Copilot (read-only) |
+| Supervisor | **Command centre** | Everything | Users, model lab, sync & device, readiness, tamper drill, demo reset |
+
+A record outside your scope answers *not found* (its existence isn't revealed), Copilot can't read it, and its ledger blocks show only hashes and signatures, so anyone can still verify the whole chain.
 
 Every signed record, amendment and handover carries the **logged-in user's name**, taken from the session and not from what's typed. Five wrong PINs lock that user for 60 s. The screen **auto-locks after 5 minutes idle**, or press the lock icon.
 
@@ -191,9 +228,9 @@ It works without any key using the built-in offline protocol engine. For the ful
 
 Models: `GEMINI_MODEL=gemini-3.8-flash` (best answers) or `gemini-3.5-flash-lite` (fastest). If the main model is slow, busy or over quota, FieldScribe retries once on `GEMINI_FALLBACK_MODEL` (default `gemini-3.5-flash-lite`) before moving to the next provider. Gemini 2.5 models are not available to new keys.
 
-**Fully offline Copilot (no internet at all):** install [Ollama](https://ollama.com), then run `ollama pull qwen2.5:7b` (~4.7 GB, needs 8 GB RAM; on 16 GB RAM `qwen2.5:14b` is better). Leave Ollama running and the Copilot uses it whenever the device is offline.
+**Fully offline Copilot (no internet at all):** install [Ollama](https://ollama.com), then run `ollama pull qwen2.5:1.5b` (~1 GB; `qwen2.5:3b` on 16 GB laptops). The query planner does the hard part (splitting complex questions into tool calls), so a small model is enough. Leave Ollama running and the Copilot uses it whenever the device is offline.
 
-Optional backups, tried in this order: `GROQ_API_KEY` (free, https://console.groq.com/keys), `OPENAI_API_KEY`, then a local model via [Ollama](https://ollama.com) (`ollama pull qwen2.5:7b`), then the offline engine. When the device is set to **Offline**, cloud providers are skipped automatically. Cloud models only receive de-identified clinical fields (no place, vehicle or crew names). Keys stay in `backend/.env` and are never returned by the API. Do not share that file or commit it.
+Optional backups, tried in this order: `GROQ_API_KEY` (free, https://console.groq.com/keys), `OPENAI_API_KEY`, then a local model via [Ollama](https://ollama.com) (`ollama pull qwen2.5:1.5b`), then the offline engine. When the device is set to **Offline**, cloud providers are skipped automatically. Cloud models only receive de-identified clinical fields (no place, vehicle or crew names). Keys stay in `backend/.env` and are never returned by the API. Do not share that file or commit it.
 
 ### Navigating the app
 
@@ -262,8 +299,11 @@ cd backend && python -m pytest -q
 | 6 | Incident | Open the incident: 108 timeline, vitals trend, care timeline, **FHIR bundle**, **Handover PDF** | Interoperable output (MedicationAdministration, Procedure, Observation, Provenance) |
 | 7 | Sync & device | **Simulate ED edit**, then go back **Online** | Outbox sync with conflict resolution |
 | 8 | ED handover | Countdown board, ATMIST summary, **Acknowledge handover** | ED receives the record before the patient arrives |
-| 9 | Audit ledger | **Tamper with a dose**: chain turns red at the exact block. **Restore original** | Tamper-evidence; the PDF footer and QR carry the ledger head |
+| 9 | Audit ledger (supervisor) | Run each attack: edit a dose, edit **and re-hash**, change the signer, delete a block, cut the tail. Each is caught by a different check. **Re-check in this browser**, then **Restore original** | Tamper-evidence that doesn't rely on trusting the server; the PDF footer and QR carry the ledger head |
 | 10 | Copilot | Click the bleeding quick prompt, then type "allergic to diclofenac. tourniquet applied at 10:05, txa 1 g iv given, collar applied, voveran 75 mg im" | Protocol card with checklist; safe items signed instantly; Voveran held for confirmation |
+| 10b | Copilot | Click the long chest-pain prompt (history + care + three questions) | History noted, only the care done is logged, aspirin flagged as already taken at home, PCI hospital chosen, recheck timer, protocol |
+| 10c | Settings → Voice ID, then Capture | Enrol, then dictate while someone else talks | Bystander speech dropped before transcription; who-spoke-when strip |
+| 10d | Sign in as Dr. Rao, then EMT-07 | Compare the panels; open another crew's incident URL | Role panels; per-incident scoping enforced by the server |
 | 11 | Model lab | Noise-robustness curve, slice F1, silent-error rate, live probe | Honest evaluation, including where it breaks |
 
 ---
@@ -289,14 +329,16 @@ cd backend && python -m pytest -q
 | NER | Rule + lexicon + fuzzy engine (36 drugs / 160+ aliases incl. Indian brands, 16 procedures, code-mixed verbs) merged with a fine-tuned **DistilBERT** token classifier (BIO: DRUG, DOSE, UNIT, ROUTE, TIME, PROC, NEG); per-field confidence + evidence trail |
 | Safety | Demo reference ranges, ×10 unit errors, allergy conflicts, duplicates across the incident, high-alert/controlled, paediatric, ambiguous brands never auto-resolved |
 | Records | FastAPI + SQLite, FHIR R4 (MedicationAdministration, Procedure, Observation, AllergyIntolerance, Encounter, Provenance) |
-| Audit | Canonical-JSON SHA-256 chain, Ed25519 signatures (`cryptography`), full replay verification |
+| Audit | Canonical-JSON SHA-256 chain (header v2 seals the signer), Ed25519 signatures (`cryptography`), sequence-gap check, signed head checkpoint outside the database (catches cut-off tails), full replay verification on the server and in the browser (WebCrypto) |
+| Voice ID | GE2E speaker encoder in numpy (2.6 MB), multi-condition enrolment, per-voice clustering, noise-matched thresholds |
+| History | Rule + lexicon extractor for conditions (SNOMED CT), home medicines (Indian brands), pre-arrival doses, procedures, pregnancy, social history, negatives; history-aware safety rules |
 | Map & routing | Offline OpenStreetMap extract (roads, lakes, parks, places) drawn with Leaflet on canvas; on-device Dijkstra routing over the road graph; OSRM and tile fallback online |
-| Agent | Tool-calling Copilot (Gemini → Groq → OpenAI → Ollama → offline engine), 9 tools incl. protocol lookup, medication check, care logging with confirmation hold |
+| Agent | Tool-calling Copilot (Gemini → Groq → OpenAI → Ollama → offline engine), 11 tools incl. protocol lookup, patient-aware medication check, hospital choice, timers, care logging with confirmation hold; a query planner splits complex messages into ordered jobs |
 | UI | React 18 + TypeScript + Vite + Tailwind + Recharts + Framer Motion, fonts bundled (fully offline) |
 
 ## 4. API (selected)
 
-`POST /api/extract` · `POST /api/asr` · `GET/POST /api/incidents` · `POST /api/incidents/{id}/records` (sign) · `GET /api/incidents/{id}/fhir` · `GET /api/incidents/{id}/pdf` · `POST /api/incidents/{id}/handover` · `GET /api/ledger/verify` · `POST /api/ledger/tamper|restore` · `GET /api/sync` · `POST /api/settings/online` · `GET /api/eval` · `GET /api/lexicon` · `POST /api/agent/chat` · `POST /api/agent/confirm` · `GET /api/agent/status`. Full interactive docs at `/docs`.
+`POST /api/extract` · `POST /api/asr` (form fields `voice_lock`, `speakers`, `strictness`) · `GET /api/voice/status` · `POST /api/voice/enroll` · `POST /api/voice/verify` · `POST /api/incidents/{id}/history` · `GET /api/device/mic` · `GET/POST /api/incidents` · `POST /api/incidents/{id}/records` (sign) · `GET /api/incidents/{id}/fhir` · `GET /api/incidents/{id}/pdf` · `POST /api/incidents/{id}/handover` · `GET /api/ledger/verify?detail=true` · `POST /api/ledger/tamper?mode=edit|rehash|signer|delete|truncate` · `POST /api/ledger/restore` · `GET /api/sync` · `POST /api/settings/online` · `GET /api/eval` · `GET /api/lexicon` · `POST /api/agent/chat` · `POST /api/agent/confirm` · `GET /api/agent/status`. Full interactive docs at `/docs`.
 
 ## 5. Configuration
 

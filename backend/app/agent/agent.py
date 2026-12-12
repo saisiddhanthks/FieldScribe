@@ -40,6 +40,10 @@ How to respond:
   the on-screen confirm button instead.
 - Never claim something was logged unless log_care returned logged=true. Mention the block number when it was logged.
 - If no incident is selected and the EMT reports a new call, call open_incident.
+- Medical history (known conditions, regular medicines, medicines taken before arrival) is noted automatically when you pass the EMT's
+  words to log_care. Use it: check_medication already accounts for it (e.g. nitrates after sildenafil, aspirin taken at home).
+- A message can hold several requests (care done + a dose question + "which hospital"). Answer every part, most urgent first:
+  critical flags, what was logged, then each question in the order asked. Never log anything phrased as a question or plan.
 - Reply in the EMT's language mix (English, Hinglish, Kannada words are fine). No markdown tables; plain text with numbered lines.
 - You support but never replace the crew's clinical judgement or local protocol."""
 
@@ -170,12 +174,19 @@ def _clean_err(e: Exception) -> str:
     return s[:300]
 
 
-def _context_note(ctx) -> str:
+def _context_note(ctx, text: str | None = None) -> str:
+    from ..nlp import history as HX
+    from . import planner
+    note = "[No incident selected]"
     if ctx.get("incident_id"):
         inc = services.get_incident(ctx["incident_id"])
         if inc:
-            return f"[Selected incident: {inc['id']} · {inc.get('complaint') or 'assessment pending'} · status {inc['status']}]"
-    return "[No incident selected]"
+            p = inc.get("patient") or {}
+            note = (f"[Selected incident: {inc['id']} · {inc.get('complaint') or 'assessment pending'} · status {inc['status']}"
+                    + (f" · ALLERGY: {', '.join(p['allergies'])}" if p.get("allergies") else "")
+                    + (f" · History: {HX.summary(p.get('history'))}" if not HX.empty(p.get("history")) else "") + "]")
+    h = planner.hint(text or "", bool(ctx.get("incident_id")))
+    return note + ("\n" + h if h else "")
 
 
 MAX_STEPS = 8
@@ -201,7 +212,7 @@ def _run_gemini(c, messages, ctx):
     contents = []
     for m in messages[-16:]:
         contents.append({"role": "model" if m["role"] == "assistant" else "user", "parts": [{"text": m["content"]}]})
-    contents[-1]["parts"][0]["text"] = _context_note(ctx) + "\n" + contents[-1]["parts"][0]["text"]
+    contents[-1]["parts"][0]["text"] = _context_note(ctx, messages[-1]["content"]) + "\n" + contents[-1]["parts"][0]["text"]
     model = c["model"]
     upper = False
     tried_fallback = False
@@ -261,7 +272,7 @@ def _run_openai(c, messages, ctx):
     msgs = [{"role": "system", "content": SYSTEM}]
     for m in messages[-16:]:
         msgs.append({"role": m["role"], "content": m["content"]})
-    msgs[-1]["content"] = _context_note(ctx) + "\n" + msgs[-1]["content"]
+    msgs[-1]["content"] = _context_note(ctx, messages[-1]["content"]) + "\n" + msgs[-1]["content"]
     tools = [{"type": "function", "function": {"name": s["name"], "description": s["description"], "parameters": s["parameters"]}} for s in T.SPECS]
     with httpx.Client(timeout=60 if not c["cloud"] else 45) as h:
         for step in range(MAX_STEPS):
@@ -296,7 +307,7 @@ def _run_ollama(c, messages, ctx):
     msgs = [{"role": "system", "content": SYSTEM}]
     for m in messages[-12:]:
         msgs.append({"role": m["role"], "content": m["content"]})
-    msgs[-1]["content"] = _context_note(ctx) + "\n" + msgs[-1]["content"]
+    msgs[-1]["content"] = _context_note(ctx, messages[-1]["content"]) + "\n" + msgs[-1]["content"]
     tools = [{"type": "function", "function": {"name": s["name"], "description": s["description"], "parameters": s["parameters"]}} for s in T.SPECS]
     opts = {"temperature": 0.2, "num_ctx": int(_env("OLLAMA_NUM_CTX", "8192"))}
     with httpx.Client(timeout=httpx.Timeout(10, read=float(_env("OLLAMA_TIMEOUT", "240")))) as h:
@@ -329,44 +340,156 @@ def _run_ollama(c, messages, ctx):
 
 # ----------------------------------------------------------------------------- offline engine
 
-_DONE_RX = re.compile(r"\b(gave|given|give[n]? him|administered|applied|started|inserted|put on|done|did|diya|de diya|lagaya|lagayi|chadhaya|"
-                      r"kiya|kodu|placed|secured|bp|pulse|spo2|sats?|grbs|gcs|rr)\b")
-_Q_RX = re.compile(r"\b(what|which|how much|has|have|did we|received|summary|summarise|summarize|status)\b")
+def _fmt_dose(c):
+    if c.get("dose") is not None:
+        try:
+            return f" {float(c['dose']):g} {c.get('unit') or ''}".rstrip()
+        except (TypeError, ValueError):
+            return f" {c['dose']}"
+    return f" {c['rate']}" if c.get("rate") else ""
 
 
 def _run_offline(messages, ctx):
+    """Deterministic engine: the planner splits the message into jobs and each job runs one tool."""
+    from . import planner
     text = messages[-1]["content"].strip()
-    t = text.lower()
     iid = ctx.get("incident_id")
-    out = []
-    if re.search(r"\b(verify|audit|tamper|ledger|chain)\b", t):
-        v = T.run("verify_audit_chain", {}, ctx)
-        return f"Audit chain {'verified' if v['valid'] else 'BROKEN at block #' + str(v['first_bad_seq'])} · {v['blocks']} blocks checked ({v['algorithm']})."
-    if re.search(r"\b(handover|atmist|hand over|summary for ed)\b", t) and iid:
-        return "Handover (ATMIST):\n" + T.run("draft_handover", {"incident_id": iid}, ctx)["handover"]
-    ex = extract(text)
-    did_something = _DONE_RX.search(t) and (ex["entities"] or ex["vitals"])
+    jobs = planner.plan(text, bool(iid))
     cards = P.match(text)
-    if not iid and (cards or did_something):
+    first, logged, answers, guide = [], [], [], []
+    needs_incident = any(j["job"] in ("log", "history") for j in jobs) or (cards and not jobs)
+    if not iid and needs_incident and ctx.get("can_write", True):
         opened = T.run("open_incident", {"complaint": cards[0]["title"] if cards else "Reported via Copilot",
                                           "triage": cards[0]["priority"] if cards else None}, ctx)
-        iid = ctx["incident_id"]
-        out.append(f"Opened incident {opened['dispatch_id']}.")
-    if did_something and iid:
-        res = T.run("log_care", {"incident_id": iid, "statement": text}, ctx)
-        if res.get("logged"):
-            items = [f"{e['name']}" + (f" {e['dose']:g} {e.get('unit', '')}" if isinstance(e.get('dose'), (int, float)) else (f" {e['rate']}" if e.get('rate') else ""))
-                     + (" (withheld)" if e["status"] == "withheld" else "") for e in res["entries"]]
-            items += [f"{v['name'].upper()} {v['value']}" for v in res["vitals"]]
-            out.append(f"Logged in block #{res['block']}: " + ", ".join(items) + ".")
-            for w in res.get("warnings", [])[:3]:
-                out.append(f"Check: {w}")
-        if res.get("needs_confirmation"):
-            out.append(f"Held, not logged: {', '.join(res['held_items'])} - critical flag:\n" + "\n".join(f"- {m}" for m in res["critical_flags"]) +
-                       "\nConfirm you have checked this and I will log it.")
-        if not res.get("logged") and not res.get("needs_confirmation"):
-            out.append(res.get("reason", "Nothing logged."))
-    if cards:
+        if "error" not in opened:
+            iid = ctx["incident_id"]
+            logged.append(f"Opened incident {opened['dispatch_id']}.")
+
+    def need_iid():
+        if not iid:
+            answers.append("Select or open an incident first, then ask again.")
+            return False
+        return True
+
+    did_log = False
+    for j in jobs:
+        k = j["job"]
+        if k == "audit":
+            v = T.run("verify_audit_chain", {}, ctx)
+            answers.append(f"Audit chain {'verified' if v.get('valid') else 'BROKEN at block #' + str(v.get('first_bad_seq'))} · {v.get('blocks')} blocks checked.")
+        elif k in ("log", "history") and iid and not did_log:
+            # one log_care call covers both: history is noted with the care (or on its own if nothing was given)
+            src = j["text"] if k == "log" else j["text"]
+            if k == "history" and any(x["job"] == "log" for x in jobs):
+                continue
+            did_log = True
+            res = T.run("log_care", {"incident_id": iid, "statement": next((x["text"] for x in jobs if x["job"] == "log"), src)}, ctx)
+            if res.get("error"):
+                logged.append(res["error"])
+                continue
+            if res.get("logged"):
+                items = [f"{e['name']}{_fmt_dose(e)}" + (" (withheld)" if e["status"] == "withheld" else "") for e in res["entries"]]
+                items += [f"{v['name'].upper()} {v['value']}" for v in res["vitals"]]
+                logged.append(f"Logged in block #{res['block']}: " + ", ".join(items) + ".")
+                for w in res.get("warnings", [])[:4]:
+                    first.append(f"Check: {w}")
+            if res.get("history_noted"):
+                logged.append(f"Medical history noted: {res['history_noted']}.")
+            if res.get("needs_confirmation"):
+                first.insert(0, f"HELD, not logged: {', '.join(res['held_items'])}. Critical flag:\n" + "\n".join(f"- {m}" for m in res["critical_flags"]) +
+                             "\nConfirm you have checked this and I will log it.")
+            if not res.get("logged") and not res.get("needs_confirmation") and not res.get("history_noted"):
+                logged.append(res.get("reason", "Nothing logged."))
+        elif k == "med_check":
+            if not need_iid():
+                continue
+            r = T.run("check_medication", {"incident_id": iid, "drug": j["drug"], "dose": j.get("dose"), "unit": j.get("unit")}, ctx)
+            if not r.get("recognised"):
+                answers.append(r.get("note") or r.get("error", "Not recognised."))
+                continue
+            crit = [f["message"] for f in r["flags"] if f["level"] == "critical"]
+            warn = [f["message"] for f in r["flags"] if f["level"] == "warning"]
+            head = f"{r['drug']}" + (f" {r['dose']:g} {r['unit']}" if isinstance(r.get("dose"), (int, float)) else "") + ": "
+            if crit:
+                head += "NOT advised without medical direction. " + " ".join(crit)
+            elif warn:
+                head += "possible, with caution. " + " ".join(warn[:3])
+            else:
+                head += "no conflict with this patient's allergies, history or doses already given."
+            if r.get("already_given"):
+                head += " Already given at " + ", ".join(h.get("time") or "?" for h in r["already_given"]) + "."
+            if r.get("protocol_reference"):
+                ref = r["protocol_reference"][0]
+                head += f" Per your 108 protocol / medical direction: {ref['dose']} ({ref['note']})."
+            answers.append(head)
+        elif k == "hospital":
+            if not need_iid():
+                continue
+            d = T.run("choose_hospital", {"incident_id": iid}, ctx)
+            if d.get("error"):
+                answers.append(d["error"]); continue
+            opts = d.get("options") or []
+            if opts:
+                best = opts[0]
+                line = f"Take to {best['name']}" + (f" ({best['eta_min']} min)" if best.get("eta_min") is not None else "")
+                if d.get("needs"):
+                    line += " - needs " + ", ".join(n.split(" (")[0].lower() for n in d["needs"])
+                line += "."
+                if d.get("note"):
+                    line += " " + d["note"]
+                alt = [o for o in opts[1:3] if o["suitable"]]
+                if alt:
+                    line += " Also suitable: " + ", ".join(f"{o['name']} ({o['eta_min']} min)" for o in alt) + "."
+                answers.append(line)
+        elif k == "timers":
+            if not need_iid():
+                continue
+            tm = T.run("care_timers", {"incident_id": iid}, ctx).get("timers", [])
+            if not tm:
+                answers.append("No timers running for this incident.")
+            else:
+                answers.append("Timers: " + "; ".join(f"{x['label']} - " + (x["status"].upper() if x["status"] != "running" else
+                                                                           (f"due in {x['due_in_min']:g} min" if x.get("due_in_min") is not None else f"{x['elapsed_min']:g} min running"))
+                                                      for x in tm[:6]) + ".")
+        elif k in ("record", "vitals", "allergies", "history_q"):
+            if not need_iid():
+                continue
+            inc = T.run("get_incident", {"incident_id": iid}, ctx)
+            if inc.get("error"):
+                answers.append(inc["error"]); continue
+            if k == "allergies":
+                p = inc["patient"]
+                answers.append(("Allergy: " + ", ".join(p["allergies"]) + ".") if p.get("allergies") else
+                               ("No known drug allergies (NKDA) recorded." if p.get("allergies_status") == "NKDA" else "Allergies not documented yet - ask now."))
+            elif k == "history_q":
+                answers.append("Medical history: " + inc["medical_history"]["summary"] + ".")
+            elif k == "vitals":
+                vit = inc.get("vitals", [])
+                names = j.get("names") or sorted({v["name"] for v in vit})
+                lines = []
+                for n in names:
+                    series = [v for v in vit if v["name"] == n]
+                    if series:
+                        vals = " -> ".join(f"{v['value']}" + (f" ({v['time']})" if v.get("time") else "") for v in series[-4:])
+                        lines.append(f"{n.upper()}: {vals}")
+                answers.append("Vitals trend: " + ("; ".join(lines) if lines else "no vitals recorded yet") + ".")
+            else:
+                care = inc.get("care_logged", [])
+                want = set(j.get("drugs") or [])
+                if want:
+                    care = [c for c in care if c["name"] in want]
+                if care:
+                    answers.append(("Given so far: " if not want else "") + "; ".join(
+                        f"{c['name']}{_fmt_dose(c)}" + (f" {c['route']}" if c.get("route") else "") + (f" at {c['time']}" if c.get("time") else "") +
+                        (" (withheld)" if c["status"] == "withheld" else "") for c in care) + ".")
+                else:
+                    answers.append((", ".join(want) + " not given on this incident.") if want else "Nothing logged yet for this incident.")
+                if inc.get("flags") and not want:
+                    answers.append("Flags: " + ", ".join(f.split(":")[1].replace("_", " ").lower() for f in inc["flags"]) + ".")
+        elif k == "handover":
+            if need_iid():
+                answers.append("Handover (ATMIST):\n" + T.run("draft_handover", {"incident_id": iid}, ctx).get("handover", ""))
+    if cards and not all(j["job"] in ("record", "vitals", "allergies", "history_q", "audit", "handover", "timers") for j in jobs) or (cards and not jobs):
         T.run("find_protocols", {"description": text}, ctx)
         top = cards[0]
         lines = [f"{top['title']} - priority {top['priority']}:"]
@@ -377,22 +500,12 @@ def _run_offline(messages, ctx):
             lines.append("Red flags: " + "; ".join(top["red_flags"]) + ".")
         if top["meds"]:
             lines.append("Per your 108 protocol / medical direction: " + "; ".join(f"{m['drug']} {m['dose']} ({m['note']})" for m in top["meds"]) + ".")
+        if len(cards) > 1:
+            lines.append("Also consider: " + ", ".join(c["title"] for c in cards[1:3]) + ".")
         lines.append("Tell me what you have done and I will log it.")
-        out.append("\n".join(lines))
-    elif iid and _Q_RX.search(t) and not did_something:
-        inc = T.run("get_incident", {"incident_id": iid}, ctx)
-        care = inc.get("care_logged", [])
-        if care:
-            out.append("So far: " + "; ".join(f"{c['name']}" + (f" {float(c['dose']):g} {c.get('unit', '')}" if c.get("dose") is not None else (f" {c['rate']}" if c.get("rate") else "")) +
-                                              (f" {c['route']}" if c.get("route") else "") + (f" at {c['time']}" if c.get("time") else "") +
-                                              (" (withheld)" if c["status"] == "withheld" else "") for c in care) + ".")
-        else:
-            out.append("Nothing logged yet for this incident.")
-        if inc["patient"].get("allergies"):
-            out.append("Allergy: " + ", ".join(inc["patient"]["allergies"]) + ".")
-        if inc.get("flags"):
-            out.append("Flags: " + ", ".join(f.split(":")[1].replace("_", " ").lower() for f in inc["flags"]) + ".")
+        guide.append("\n".join(lines))
+    out = first + logged + answers + guide
     if not out:
-        out.append("Describe the patient (what happened, symptoms, vitals) for first-aid steps, or tell me what you have given and I will log it. "
-                   "You can also ask for a handover summary or an audit check.")
+        out.append("Describe the patient (what happened, symptoms, vitals, past history) for first-aid steps, or tell me what you have given "
+                   "and I will log it. You can ask several things at once: a dose check, the nearest suitable hospital, vitals trend, timers, handover.")
     return "\n\n".join(out)

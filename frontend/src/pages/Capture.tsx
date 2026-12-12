@@ -1,13 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { AnimatePresence, motion } from 'framer-motion'
-import { Mic, Square, Keyboard, PenLine, Check, X, ChevronDown, ShieldCheck, Plus, Sparkles, Ban, Loader2 } from 'lucide-react'
+import { Mic, Square, Keyboard, PenLine, Check, X, ChevronDown, ShieldCheck, Plus, Sparkles, Ban, Loader2, UserCheck, RefreshCw, History } from 'lucide-react'
 import clsx from 'clsx'
 import { Languages } from 'lucide-react'
 import { ASR_LANGS, asrLang, setAsrLang, type AsrLang } from '../lib/lang'
 import { api, ROUTE_LABEL, VITAL_COLOR, VITAL_LABEL } from '../lib/api'
 import { entrySentence, listenConfirm, readbackOn, speak } from '../lib/speech'
 import { ClockPanel } from '../components/Clinical'
+import { LevelDot, MicProblemCard, VoiceLockStrip, useRecorder } from '../components/Mic'
+import { setVoiceLock, voiceLock, type VoiceLock } from '../lib/audio'
 import { useAuth } from '../components/Auth'
 import { ConfBar, Empty, FlagLine, Hash, Modal, Numeric, Panel, Status, Triage, useFetch, useToast } from '../components/ui'
 
@@ -208,6 +210,7 @@ export default function Capture() {
                     : ex.patient.allergies_status === 'NKDA' ? <span className="chip bg-hr/10 text-hr">NKDA</span> : <span className="chip bg-warn/10 text-warn">Allergies not stated</span>}
                   {ex.patient.medico_legal && <span className="chip bg-co2/15 text-co2">Medico-legal</span>}
                 </div>
+                <HistoryChips h={ex.patient.history} />
                 {ex.vitals.length > 0 && (
                   <div className="grid grid-cols-3 gap-2">
                     {ex.vitals.filter((v: any) => v.name !== 'pupils').map((v: any, i: number) => (
@@ -292,6 +295,25 @@ export default function Capture() {
         </div>
       </div>
       <NewIncident open={newOpen} onClose={() => setNewOpen(false)} onCreated={(i: any) => { reloadIncs(); setIncId(i.id); setNewOpen(false); toast('ok', `Incident ${i.dispatch_id} opened`) }} />
+    </div>
+  )
+}
+
+export function HistoryChips({ h, empty }: { h: any; empty?: string }) {
+  if (!h || !(h.none_known || ['conditions', 'negatives', 'medications', 'pre_arrival', 'procedures', 'social'].some(k => h[k]?.length)))
+    return empty ? <p className="text-[13px] text-faint">{empty}</p> : null
+  return (
+    <div className="rounded-md border border-co2/30 bg-co2/[.05] px-3 py-2">
+      <div className="flex items-center gap-1.5 text-[13px] text-co2 mb-1.5"><History size={14} />Medical history noted</div>
+      <div className="flex flex-wrap gap-1.5 text-[12.5px]">
+        {h.none_known && <span className="chip bg-hr/10 text-hr">No significant past history</span>}
+        {(h.conditions || []).map((c: any) => <span key={c.name} className="chip bg-raise" title={c.evidence}>{c.name}{c.weeks ? ` · ${c.weeks} wk` : ''}</span>)}
+        {(h.procedures || []).map((c: any) => <span key={c.name} className="chip bg-raise text-dim" title={c.evidence}>past: {c.name}</span>)}
+        {(h.medications || []).map((m: any) => <span key={m.name} className="chip bg-spo2/10 text-spo2" title={m.evidence}>on {m.name}{m.dose ? ` ${m.dose}` : ''}{m.frequency ? ` ${m.frequency}` : ''}{m.note ? ' (missed)' : ''}</span>)}
+        {(h.pre_arrival || []).map((m: any) => <span key={m.name} className="chip bg-warn/10 text-warn" title={m.evidence}>took before arrival: {m.name}{m.dose ? ` ${m.dose}` : ''}{m.time ? ` at ${m.time}` : ''}</span>)}
+        {(h.social || []).map((x: string) => <span key={x} className="chip bg-raise text-dim">{x}</span>)}
+        {(h.negatives || []).map((c: any) => <span key={c.name} className="chip bg-black border border-line2 text-faint">no {c.name.toLowerCase()}</span>)}
+      </div>
     </div>
   )
 }
@@ -427,68 +449,77 @@ function Field({ label, conf, children, className }: { label: string; conf?: any
 
 function Recorder({ asr, onText }: { asr: any; onText: (t: string, meta: any) => void }) {
   const toast = useToast()
-  const [rec, setRec] = useState<MediaRecorder | null>(null)
-  const [secs, setSecs] = useState(0)
+  const { user } = useAuth()
+  const r = useRecorder()
   const [busy, setBusy] = useState(false)
-  const cv = useRef<HTMLCanvasElement>(null)
-  const raf = useRef(0)
-  const stop = () => rec?.stop()
-  const start = async () => {
+  const [vl, setVl] = useState<VoiceLock>(voiceLock())
+  const [lastLock, setLastLock] = useState<any>(null)
+  const { data: vs, reload: reloadVs } = useFetch(() => api.voiceStatus().catch(() => null), [])
+  useEffect(() => { const h = () => setVl(voiceLock()); window.addEventListener('fs:voicelock', h); return () => window.removeEventListener('fs:voicelock', h) }, [])
+  const enrolled = !!vs?.me
+  const lockOn = vl.on && enrolled && vs?.available
+  const partners = (vs?.roster || []).filter((p: any) => p.user_id !== user?.id)
+  const start = async () => { setLastLock(null); await r.start() }
+  const stop = async () => {
+    const res = await r.stop()
+    if (!res) return
+    if (res.seconds < 0.4) return toast('info', 'Too short. Hold the button a little longer.')
+    if (res.peak < 0.01) return toast('err', 'Silence recorded. Check the microphone is not muted (Settings → Microphone).')
+    setBusy(true)
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } })
-      const mr = new MediaRecorder(stream)
-      const chunks: BlobPart[] = []
-      const ac = new AudioContext()
-      const an = ac.createAnalyser(); an.fftSize = 2048
-      ac.createMediaStreamSource(stream).connect(an)
-      const buf = new Uint8Array(an.fftSize)
-      const started = Date.now()
-      const draw = () => {
-        const c = cv.current
-        if (c) {
-          const g = c.getContext('2d')!, w = c.width = c.clientWidth * 2, h = c.height = 140
-          an.getByteTimeDomainData(buf)
-          g.fillStyle = '#000'; g.fillRect(0, 0, w, h)
-          g.strokeStyle = '#35d0f0'; g.lineWidth = 3; g.shadowColor = '#35d0f0'; g.shadowBlur = 8; g.beginPath()
-          for (let i = 0; i < buf.length; i++) { const x = (i / buf.length) * w, y = (buf[i] / 255) * h; i ? g.lineTo(x, y) : g.moveTo(x, y) }
-          g.stroke()
-        }
-        setSecs(Math.floor((Date.now() - started) / 1000))
-        raf.current = requestAnimationFrame(draw)
-      }
-      draw()
-      mr.ondataavailable = e => chunks.push(e.data)
-      mr.onstop = async () => {
-        cancelAnimationFrame(raf.current); stream.getTracks().forEach(t => t.stop()); ac.close(); setRec(null)
-        const blob = new Blob(chunks, { type: mr.mimeType || 'audio/webm' })
-        setBusy(true)
-        try {
-          const r: any = await api.asr(blob)
-          if (!r.text) toast('info', 'No speech detected - try again closer to the mic')
-          else { onText(r.text, r); toast('ok', `Transcribed ${r.audio_seconds}s of audio in ${r.elapsed_seconds}s on-device`) }
-        } catch (e: any) { toast('err', e.message) } finally { setBusy(false) }
-      }
-      mr.start(); setRec(mr)
-    } catch (e: any) { toast('err', 'Microphone unavailable: ' + e.message) }
+      const out: any = await api.asr(res.wav, asrLang(), lockOn ? { on: true, speakers: vl.partners, strictness: vl.strictness } : undefined)
+      setLastLock(out.voice_lock || null)
+      if (!out.text) toast('info', out.voice_lock ? 'No words from an enrolled crew voice. Speak closer to the microphone.' : 'No speech detected. Try again closer to the mic.')
+      else { onText(out.text, out); toast('ok', `Transcribed ${out.audio_seconds}s on-device in ${out.elapsed_seconds}s${out.voice_lock ? ` · voice lock kept ${out.voice_lock.kept_s}s, dropped ${out.voice_lock.dropped_s}s` : ''}`) }
+    } catch (e: any) { toast('err', e.message) } finally { setBusy(false) }
   }
   return (
     <div className="mb-3">
       <div className="rounded-md border border-line bg-black overflow-hidden relative">
-        <canvas ref={cv} className="w-full h-[70px] block" />
-        {!rec && !busy && <div className="absolute inset-0 flex items-center justify-center text-[13px] text-faint">Microphone idle</div>}
-        {busy && <div className="absolute inset-0 flex items-center justify-center gap-2 text-[13px] text-spo2"><Loader2 size={14} className="animate-spin" />Transcribing on this device with Whisper ({asr?.model} · {asr?.compute_type})</div>}
+        <canvas ref={r.canvas} className="w-full h-[70px] block" />
+        {!r.on && !busy && <div className="absolute inset-0 flex items-center justify-center text-[13px] text-faint">Microphone idle</div>}
+        {busy && <div className="absolute inset-0 flex items-center justify-center gap-2 text-[13px] text-spo2"><Loader2 size={14} className="animate-spin" />{lockOn ? 'Checking voices, then ' : ''}transcribing on this device ({asr?.model} · {asr?.compute_type})</div>}
       </div>
-      <div className="flex items-center gap-3 mt-2.5">
-        {!rec ? (
+      <div className="flex flex-wrap items-center gap-3 mt-2.5">
+        {!r.on ? (
           <button className="btn-pri" onClick={start} disabled={busy}><Mic size={16} />Start dictation</button>
         ) : (
-          <button className="btn-danger" onClick={stop}><Square size={14} />Stop · <span className="num">{String(Math.floor(secs / 60)).padStart(2, '0')}:{String(secs % 60).padStart(2, '0')}</span></button>
+          <button className="btn-danger" onClick={stop}><Square size={14} />Stop · <span className="num">{String(Math.floor(r.secs / 60)).padStart(2, '0')}:{String(r.secs % 60).padStart(2, '0')}</span></button>
         )}
-        {rec && <span className="w-2.5 h-2.5 rounded-full bg-alarm blink" />}
+        {r.on && <LevelDot level={r.level} />}
         <span className={clsx('text-[13px]', asr?.available ? 'text-dim' : 'text-warn')}>
-          {asr?.available ? `Offline ASR ready · faster-whisper ${asr.model} ${asr.compute_type}${asr.loaded ? '' : ' (loads on first use)'}` : 'Offline ASR not installed on this server: pip install faster-whisper. Typing still works.'}
+          {asr?.available ? `Offline speech · Whisper ${asr.model} ${asr.compute_type}${asr.loaded ? '' : ' (loads on first use)'}` : 'Offline ASR not installed on this server: pip install faster-whisper. Typing still works.'}
         </span>
       </div>
+      {r.problem && <div className="mt-2.5"><MicProblemCard problem={r.problem} onRetry={start} /></div>}
+      {vs?.available && (
+        <div className="mt-2.5 rounded-md border border-line2 px-3 py-2 flex flex-wrap items-center gap-x-3 gap-y-2 text-[13px]">
+          <label className="flex items-center gap-2 cursor-pointer">
+            <input type="checkbox" className="accent-[#3ee07f] w-4 h-4" checked={vl.on} disabled={!enrolled}
+              onChange={e => setVoiceLock({ on: e.target.checked })} />
+            <UserCheck size={15} className={lockOn ? 'text-hr' : 'text-faint'} />
+            <span className={lockOn ? 'text-ink' : 'text-dim'}>Voice lock: only listen to {partners.length && vl.partners.length ? 'my crew' : 'me'}</span>
+          </label>
+          {!enrolled && <Link to="/settings#voice" className="text-spo2 hover:underline">Enrol your voice (20 s) to turn it on</Link>}
+          {enrolled && partners.length > 0 && (
+            <span className="flex flex-wrap items-center gap-1.5">
+              <span className="text-faint">+ partner:</span>
+              {partners.map((p: any) => {
+                const on = vl.partners.includes(p.user_id)
+                return <button key={p.user_id} onClick={() => setVoiceLock({ partners: on ? vl.partners.filter(x => x !== p.user_id) : [...vl.partners, p.user_id] })}
+                  className={clsx('chip h-6 px-2 border', on ? 'border-hr/50 bg-hr/10 text-hr' : 'border-line2 text-dim')}>{p.name}</button>
+              })}
+            </span>
+          )}
+          {enrolled && (
+            <select className="input h-7 w-auto py-0 text-[12.5px] ml-auto" value={vl.strictness} onChange={e => setVoiceLock({ strictness: e.target.value as any })} aria-label="Voice lock strictness">
+              <option value="relaxed">Relaxed</option><option value="normal">Normal</option><option value="strict">Strict</option>
+            </select>
+          )}
+          {enrolled && <button className="text-faint hover:text-ink" onClick={reloadVs} aria-label="Refresh voice roster"><RefreshCw size={13} /></button>}
+        </div>
+      )}
+      <VoiceLockStrip lock={lastLock} />
     </div>
   )
 }

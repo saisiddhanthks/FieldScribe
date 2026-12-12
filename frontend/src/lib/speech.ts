@@ -1,4 +1,5 @@
 import { api, ROUTE_LABEL } from './api'
+import { recordFor } from './audio'
 
 /** Spoken read-back with the operating system's built-in (offline) voices, plus a short
  *  voice-confirm capture transcribed by the on-device Whisper. */
@@ -42,20 +43,16 @@ export function entrySentence(e: any): string {
   return `${f.drug}, ${dose}, ${ROUTE_LABEL[f.route] || f.route || 'route not stated'}${f.time ? `, at ${f.time}` : ''}${held ? ', withheld' : ''}`
 }
 
-/** Record a few seconds and decide confirm / cancel / unclear. */
+/** Record a few seconds and decide confirm / cancel / unclear. When the signer has a voice ID, the answer only
+ *  counts if it is their voice: a bystander saying "yes" cannot sign a record. */
 export async function listenConfirm(seconds = 4): Promise<'confirm' | 'cancel' | null> {
-  let stream: MediaStream
-  try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }) } catch { return null }
-  const mr = new MediaRecorder(stream)
-  const chunks: BlobPart[] = []
-  mr.ondataavailable = e => chunks.push(e.data)
-  const done = new Promise<void>(r => { mr.onstop = () => r() })
-  mr.start(); beep(880, 0.08)
-  await new Promise(r => setTimeout(r, seconds * 1000))
-  mr.stop(); stream.getTracks().forEach(t => t.stop())
-  await done
+  let res
+  beep(880, 0.08)
+  try { res = await recordFor(seconds) } catch { return null }
   try {
-    const r: any = await api.asr(new Blob(chunks, { type: mr.mimeType || 'audio/webm' }))
+    let r: any
+    try { r = await api.asr(res.wav, undefined, { on: true, speakers: [], strictness: 'strict' }) }
+    catch (e: any) { if (/voice id is enrolled/i.test(e.message)) r = await api.asr(res.wav); else throw e }
     const t = (r.text || '').toLowerCase()
     if (/\b(cancel|no|stop|wait|don'?t|nahi|nahin|beda)\b/.test(t)) return 'cancel'
     if (/\b(confirm|confirmed|yes|yeah|sign|ok|okay|correct|haan|ha|houdu|sari)\b/.test(t)) return 'confirm'

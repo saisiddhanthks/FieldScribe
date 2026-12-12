@@ -6,8 +6,8 @@
 param(
     [switch]$NoAI,          # skip Ollama and the local AI model
     [switch]$NoMap,         # skip the offline street map
-    [string]$Speech = "",   # Whisper model: large-v3-turbo | small | base (default: picked from memory)
-    [string]$AIModel = ""   # qwen2.5:7b | qwen2.5:3b | qwen2.5:1.5b (default: picked from memory)
+    [string]$Speech = "",   # Whisper model: small | base (default: picked from memory); large-v3-turbo only on request
+    [string]$AIModel = ""   # qwen2.5:1.5b | qwen2.5:3b (default: picked from memory); qwen2.5:7b only on request
 )
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
@@ -129,7 +129,7 @@ else {
         $upOk = $false
         try { $null = Invoke-WebRequest "http://127.0.0.1:11434/api/tags" -UseBasicParsing -TimeoutSec 2; $upOk = $true } catch {}
         if (-not $upOk) { Start-Process $ollama -ArgumentList "serve" -WindowStyle Hidden; Start-Sleep -Seconds 4 }
-        if (-not $AIModel) { if ($ramGB -ge 14) { $AIModel = "qwen2.5:7b" } elseif ($ramGB -ge 7) { $AIModel = "qwen2.5:3b" } else { $AIModel = "qwen2.5:1.5b" } }
+        if (-not $AIModel) { if ($ramGB -ge 15) { $AIModel = "qwen2.5:3b" } else { $AIModel = "qwen2.5:1.5b" } }
         $have = ""
         try { $have = (& $ollama list 2>&1 | Out-String) } catch {}
         if ($have -match [regex]::Escape($AIModel)) { Ok "$AIModel already downloaded" }
@@ -145,11 +145,11 @@ else {
 
 # ------------------------------------------------------------------ 5. Whisper
 Step 5 $StepTotal "Speech recognition model (Whisper, runs offline)"
-if (-not $Speech) { if ($ramGB -ge 8) { $Speech = "large-v3-turbo" } else { $Speech = "small" } }
+if (-not $Speech) { if ($ramGB -ge 6) { $Speech = "small" } else { $Speech = "base" } }
 $mdir = Join-Path $Dest "backend\models\$Speech"
 if ((Test-Path $mdir) -and (Get-ChildItem $mdir -ErrorAction SilentlyContinue)) { Ok "$Speech already downloaded" }
 else {
-    Note "Downloading Whisper $Speech (about 0.5-1.6 GB)..."
+    Note "Downloading Whisper $Speech (about 0.15-0.5 GB)..."
     Push-Location (Join-Path $Dest "backend")
     & $venvPy fetch_model.py $Speech
     $rc = $LASTEXITCODE

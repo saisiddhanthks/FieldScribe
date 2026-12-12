@@ -10,30 +10,30 @@ from .nlp.ner import extract
 SCENARIOS = [
     {"place": "Silk Board junction, Hosur Rd", "lat": 12.9177, "lng": 77.6233, "dest": "Jayadeva Institute of Cardiology", "eta": 9,
      "status": "transporting", "hours_ago": 0.4, "crew": 0,
-     "notes": ["call received at {t0}, reached scene at {t1}. 58 year old male, chest pain since 40 minutes, sweating. bp 150/94, pulse 108, spo2 93. no known allergies.",
+     "notes": ["call received at {t0}, reached scene at {t1}. 58 year old male, chest pain since 40 minutes, sweating. known case of diabetes and hypertension on metformin 500 mg bd and telma 40 od, smoker. bp 150/94, pulse 108, spo2 93. no known allergies.",
                "ecosprin 300 mg chewed at {t2}. sorbitrate 5 mg sublingual at {t3}. ecg done at {t3}, st elevation. oxygen 4 litres by nasal cannula. 18g cannula left forearm at {t4}. triage red. left scene at {t5}", "reassessed at {t5}: bp 138/88, pulse 96, spo2 97, pain 4/10."]},
     {"place": "Outer Ring Rd, Marathahalli", "lat": 12.9569, "lng": 77.7011, "dest": "Victoria Hospital", "eta": 14,
      "status": "transporting", "hours_ago": 0.7, "crew": 1,
-     "notes": ["call received at {t0}, on scene at {t1}. rta two wheeler, 24 year old male, helmet absent. gcs 13, e3 v4 m6. bp 100/64, pulse 122. bleeding from scalp, pressure dressing applied. c collar applied.",
+     "notes": ["call received at {t0}, on scene at {t1}. rta two wheeler, 24 year old male, helmet absent. no past medical history. gcs 13, e3 v4 m6. bp 100/64, pulse 122. bleeding from scalp, pressure dressing applied. c collar applied.",
                "ringer lactate 500 ml iv started at {t2}. txa 1 g iv at {t3}. fentanyl 50 mcg iv at {t4}. pupils equal reactive. triage red. medico legal case, police informed. left scene at {t5}", "en route at {t5}: bp 112/72, pulse 108, gcs 14, spo2 98."]},
     {"place": "Jayanagar 4th Block", "lat": 12.9293, "lng": 77.5824, "dest": "St. John's Medical College Hospital", "eta": 0,
      "status": "handed_over", "hours_ago": 3.2, "crew": 2,
-     "notes": ["call received at {t0}, reached scene at {t1}. 9 year old girl weight 28 kg, wheezing, breathless. spo2 89, rr 34. allergic to penicillin.",
+     "notes": ["call received at {t0}, reached scene at {t1}. 9 year old girl weight 28 kg, known asthmatic on budecort inhaler, wheezing, breathless. spo2 89, rr 34. allergic to penicillin.",
                "asthalin 2.5 mg nebulised at {t2}. ipravent 250 mcg nebulised at {t3}. at {t4} spo2 95, rr 26. hydrocortisone 100 mg iv at {t4}. triage yellow. reached hospital at {t5}"]},
     {"place": "Yeshwanthpur industrial area", "lat": 13.0285, "lng": 77.5401, "dest": "K.C. General Hospital", "eta": 0,
      "status": "handed_over", "hours_ago": 6.5, "crew": 3,
-     "notes": ["call received at {t0}, reached scene at {t1}. 46 year old female, known diabetic, unresponsive. grbs 42. gcs 9.",
+     "notes": ["call received at {t0}, reached scene at {t1}. 46 year old female, known diabetic on insulin, missed her meal, unresponsive. grbs 42. gcs 9.",
                "d25 100 ml iv at {t2}. at {t4} grbs 118, gcs 14. avil 22.75 mg im not given. triage yellow. reached hospital at {t5}"]},
     {"place": "Hebbal flyover", "lat": 13.0358, "lng": 77.5970, "dest": "NIMHANS", "eta": 11,
      "status": "on_scene", "hours_ago": 0.15, "crew": 4,
-     "notes": ["call received at {t0}, reached scene at {t1}. 67 year old male, sudden slurred speech and weakness of right arm, onset 50 minutes. bp 182/104, grbs 136, gcs 14. triage red."]},
+     "notes": ["call received at {t0}, reached scene at {t1}. 67 year old male, sudden slurred speech and weakness of right arm, onset 50 minutes. known hypertensive, h/o af on acitrom. bp 182/104, grbs 136, gcs 14. triage red."]},
     {"place": "Whitefield, ITPL main rd", "lat": 12.9855, "lng": 77.7362, "dest": "Victoria Hospital", "eta": 0,
      "status": "handed_over", "hours_ago": 9.0, "crew": 5,
      "notes": ["call received at {t0}, reached scene at {t1}. 31 year old female, allergic reaction after prawns, lip swelling, urticaria, wheeze. bp 88/56, pulse 128.",
                "adrenaline 0.5 mg im at {t2} into the thigh. avil 45.5 mg iv at {t3}. normal saline 1000 ml iv. efcorlin 200 mg iv at {t4}. at {t4} bp 110/70, pulse 104, spo2 97. triage red. reached hospital at {t5}"]},
     {"place": "KR Puram railway station", "lat": 13.0007, "lng": 77.6770, "dest": "Victoria Hospital", "eta": 0,
      "status": "handed_over", "hours_ago": 13.0, "crew": 0,
-     "notes": ["call received at {t0}, reached scene at {t1}. 35 year old male, generalised fits for 6 minutes. gcs 8, spo2 90.",
+     "notes": ["call received at {t0}, reached scene at {t1}. 35 year old male, known epileptic on levipil 500 mg bd, missed doses for 2 days, generalised fits for 6 minutes. gcs 8, spo2 90.",
                "midazolam 5 mg im at {t2}. oxygen 10 litres by non rebreather. recovery position. fits stopped. grbs 104. triage yellow. reached hospital at {t5}"]},
     {"place": "Electronic City phase 1", "lat": 12.8452, "lng": 77.6602, "dest": "St. John's Medical College Hospital", "eta": 0,
      "status": "handed_over", "hours_ago": 17.5, "crew": 1,
@@ -53,6 +53,7 @@ def _fmt(dt):
 def seed(reset: bool = False) -> None:
     if reset:
         db.reset()
+        audit.clear_checkpoint()          # a deliberate demo reset starts a new chain
         db.get()
     random.seed(108)
     db.set_setting("online", "1")
@@ -85,7 +86,9 @@ def seed(reset: bool = False) -> None:
         if sc["status"] != "on_scene":
             services.update_incident(inc["id"], {"status": "transporting"}, inc["crew"], ts=times[5])
         if sc["status"] == "handed_over":
-            services.handover(inc["id"], random.choice(["Dr. A. Rao (ED)", "Dr. K. Menon (ED)", "Dr. S. Patil (ED)"]),
+            # the doctor on duty at the receiving hospital accepts (demo ED accounts are tied to their hospital)
+            services.handover(inc["id"], {"Victoria Hospital": "Dr. A. Rao (ED)", "Jayadeva Institute of Cardiology": "Dr. K. Menon (ED)"}
+                              .get(sc["dest"], "Dr. S. Patil (ED)"),
                               ts=times[5] + timedelta(minutes=random.randint(14, 26)))
     # first 6 incidents synced; the two live ones keep items queued to show offline buffering
     services.run_sync()

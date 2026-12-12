@@ -48,6 +48,13 @@ SPECS: list[dict] = [
     {"name": "verify_audit_chain",
      "description": "Verify the hash-chained, signed audit ledger and report any tampering.",
      "parameters": {"type": "object", "properties": {}}},
+    {"name": "choose_hospital",
+     "description": "Rank receiving hospitals for this patient by what the condition needs (cath lab, stroke unit, trauma, burns...) and road time. "
+                    "Use for 'where should we take him', 'nearest cath lab'.",
+     "parameters": {"type": "object", "properties": {"incident_id": {"type": "string"}}, "required": ["incident_id"]}},
+    {"name": "care_timers",
+     "description": "Clinical timers for this incident: vitals recheck, repeat-dose windows, tourniquet time, golden hour, what is due now.",
+     "parameters": {"type": "object", "properties": {"incident_id": {"type": "string"}}, "required": ["incident_id"]}},
 ]
 WRITE_TOOLS = {"log_care", "open_incident", "confirm_flagged_care"}
 
@@ -58,6 +65,7 @@ def _deid(inc: dict, cloud: bool) -> dict:
         "incident_id": inc["id"], "status": inc["status"], "triage": inc.get("triage"), "complaint": inc.get("complaint"),
         "patient": {k: v for k, v in (inc.get("patient") or {}).items() if k in
                     ("age", "sex", "weight_kg", "allergies", "allergies_status", "chief_complaints", "medico_legal", "triage")},
+        "medical_history": _hx_brief((inc.get("patient") or {}).get("history")),
         "workflow": inc.get("workflow"), "destination": inc.get("destination"),
     }
     if not cloud:
@@ -69,6 +77,16 @@ def _deid(inc: dict, cloud: bool) -> dict:
         out["vitals"] = [{"name": v["name"], "value": v["value"], "time": v.get("time")} for v in inc.get("vitals", [])]
         out["flags"] = sorted({f"{a['level']}:{a['code']}" for a in inc.get("alerts", []) if a.get("level") != "info"})
     return out
+
+
+def _hx_brief(h: dict | None) -> dict:
+    from ..nlp import history as HX
+    if HX.empty(h):
+        return {"summary": "none recorded"}
+    return {"summary": HX.summary(h), "conditions": [c["name"] for c in h.get("conditions", [])],
+            "regular_medicines": [m["name"] + (f" {m['dose']}" if m.get("dose") else "") for m in h.get("medications", [])],
+            "taken_before_arrival": [m["name"] + (f" {m['dose']}" if m.get("dose") else "") for m in h.get("pre_arrival", [])],
+            "denies": [n["name"] for n in h.get("negatives", [])]}
 
 
 def run(name: str, args: dict, ctx: dict) -> dict:
@@ -90,6 +108,10 @@ def _iid(args, ctx):
     iid = args.get("incident_id") or ctx.get("incident_id")
     if not iid:
         raise KeyError("incident_id (no incident selected)")
+    from .. import auth, db
+    row = db.q1("SELECT crew, destination, handover_by, mci_id, team FROM incidents WHERE id=?", (iid,))
+    if not row or not auth.sees(row):
+        raise KeyError(iid)            # outside the signed-in user's scope: same as not found
     return iid
 
 
@@ -118,22 +140,26 @@ def _dispatch(name: str, a: dict, ctx: dict) -> dict:
                               for i in services.list_incidents() if i["status"] in ("on_scene", "transporting")]}
     if name == "check_medication":
         iid = _iid(a, ctx)
-        stmt = f"{a['drug']} {a.get('dose', '')} {a.get('unit', '')} {a.get('route', '')}".strip()
+        dose = a.get("dose")
+        stmt = f"gave {a['drug']} {dose if dose not in (None, '') else ''} {a.get('unit') or ''} {a.get('route') or ''}".strip()
         inc = services.get_incident(iid) or {}
-        # run the safety engine with this incident's allergies, age and dose history
-        allergies = (inc.get("patient") or {}).get("allergies", [])
-        txt = stmt + (f". allergic to {', '.join(allergies)}" if allergies else "")
-        if (inc.get("patient") or {}).get("age") is not None:
-            txt += f". {inc['patient']['age']} year old"
-        r = extract(txt, services.history_for(iid))
+        # the safety engine with this incident's allergies, age, weight, medical history and doses already given
+        r = extract(stmt, services.history_for(iid), patient=inc.get("patient") or {})
         meds = [e for e in r["entities"] if e["kind"] == "medication"]
         if not meds:
             return {"recognised": False, "note": f"'{a['drug']}' is not in the FieldScribe drug lexicon; check spelling or protocol."}
         e = meds[0]
-        return {"recognised": True, "drug": e["fields"]["drug"]["value"], "rxnorm": e["codes"].get("rxnorm"),
-                "dose": e["fields"]["dose"]["value"], "unit": e["fields"]["unit"]["value"], "route": e["fields"]["route"]["value"],
-                "flags": [{"level": f["level"], "code": f["code"], "message": f["message"]} for f in e["flags"]],
-                "safe_to_proceed": not any(f["level"] == "critical" for f in e["flags"])}
+        drug = e["fields"]["drug"]["value"]
+        refs = [{"protocol": p["title"], "dose": m["dose"], "note": m["note"]} for p in P.PROTOCOLS for m in p["meds"] if m["drug"] == drug]
+        flags = [{"level": f["level"], "code": f["code"], "message": f["message"]} for f in e["flags"]
+                 if not (dose in (None, "") and f["code"] in ("DOSE_MISSING", "DOSE_DEFAULTED"))]
+        flags += [{"level": x["level"], "code": x["code"], "message": x["message"]} for x in r["alerts"]
+                  if x.get("source") == "history" and not x.get("entity_id") and x["level"] != "info"]
+        return {"recognised": True, "drug": drug, "rxnorm": e["codes"].get("rxnorm"),
+                "dose": e["fields"]["dose"]["value"] if dose not in (None, "") else None, "unit": e["fields"]["unit"]["value"],
+                "route": e["fields"]["route"]["value"], "protocol_reference": refs,
+                "already_given": [h for h in services.history_for(iid) if h.get("drug") == drug and not h.get("negated")],
+                "flags": flags, "safe_to_proceed": not any(f["level"] == "critical" for f in flags)}
     if name == "log_care":
         return log_care(_iid(a, ctx), a.get("statement", ""), False, ctx)
     if name == "confirm_flagged_care":
@@ -150,6 +176,15 @@ def _dispatch(name: str, a: dict, ctx: dict) -> dict:
     if name == "verify_audit_chain":
         v = audit.verify()
         return {k: v[k] for k in ("valid", "blocks", "first_bad_seq", "problems", "algorithm")}
+    if name == "choose_hospital":
+        from .. import field
+        d = field.destinations(_iid(a, ctx))
+        return {"condition": d["condition"], "needs": [n["label"] for n in d["needs"]], "note": d["note"],
+                "options": [{k: h[k] for k in ("name", "eta_min", "distance_km", "suitable", "has", "missing", "current")} for h in d["hospitals"][:4]]}
+    if name == "care_timers":
+        from .. import clock
+        inc = services.get_incident(_iid(a, ctx))
+        return {"timers": [{k: t[k] for k in ("label", "status", "elapsed_min", "due_in_min", "message")} for t in clock.timers(inc)]}
     return {"error": f"unknown tool {name}"}
 
 
@@ -159,24 +194,25 @@ PENDING: dict[str, dict] = {}
 def log_care(iid: str, statement: str, ack: bool, ctx: dict) -> dict:
     """Log what the EMT reports as done. Safe items are signed immediately; items with a
     critical flag are held as a pending confirmation (never silently dropped, never auto-logged)."""
+    from . import planner
+    from ..nlp import history as HX
     inc = services.get_incident(iid)
     if not inc:
         raise KeyError(iid)
-    r = extract(statement, services.history_for(iid))
+    original = statement
+    statement = planner.care_only(statement)          # questions and plans in the same message are never logged
     pat = inc.get("patient") or {}
-    if pat.get("allergies") or pat.get("age") is not None:
-        # re-run safety with this patient's known allergies / age
-        ctx_text = statement + (f". allergic to {', '.join(pat['allergies'])}" if pat.get("allergies") else "") + \
-            (f". {pat['age']} year old" if pat.get("age") is not None else "")
-        r2 = extract(ctx_text, services.history_for(iid))
-        r["alerts"] = [a for a in r2["alerts"] if a["code"] != "ALLERGY_UNKNOWN"]
-        for e, e2 in zip(r["entities"], r2["entities"]):
-            e["flags"] = e2["flags"]
-            for a in r["alerts"]:
-                if a.get("entity_id") == e2["id"]:
-                    a["entity_id"] = e["id"]
+    r = extract(statement, services.history_for(iid), patient=pat)
+    hx = (r.get("patient") or {}).get("history")
     if not r["entities"] and not r["vitals"]:
-        return {"logged": False, "reason": "No medication, procedure or vital sign recognised in the statement. Ask the EMT to restate drug, dose and route."}
+        if not HX.empty(hx):
+            h = services.add_history(iid, statement, (ctx.get("signer") or inc["crew"]) + " via Copilot")
+            ctx.setdefault("history_noted", []).append(h)
+            return {"logged": False, "history_noted": h["summary"], "block": h["block"],
+                    "reason": "Medical history noted on the record (nothing given or measured in this statement)."}
+        why = "Only questions or plans, nothing reported as done." if original.strip() and not statement.strip() else \
+            "No medication, procedure or vital sign recognised in the statement. Ask the EMT to restate drug, dose and route."
+        return {"logged": False, "reason": why}
     for e in r["entities"]:
         e["status"] = "withheld" if e["negated"] else "confirmed"
     crit_ids = {e["id"] for e in r["entities"] if any(f["level"] == "critical" for f in e["flags"])} if not ack else set()
@@ -186,6 +222,8 @@ def log_care(iid: str, statement: str, ack: bool, ctx: dict) -> dict:
     if safe or r["vitals"]:
         item = _sign(iid, inc, statement, safe, r["vitals"], r, ctx, ack)
         out.update({"logged": True, **{k: item[k] for k in ("record_id", "block", "entries", "vitals", "warnings")}})
+        if not HX.empty(hx):
+            out["history_noted"] = HX.summary(hx)
     if held:
         pid = "P-" + uuid.uuid4().hex[:8]
         crit_alerts = [a for a in r["alerts"] if a.get("entity_id") in crit_ids and a["level"] == "critical"]
@@ -229,6 +267,7 @@ def _sign(iid, inc, statement, entities, vitals, r, ctx, ack) -> dict:
 
 
 def draft_handover(iid: str) -> str:
+    from ..nlp import history as HX
     inc = services.get_incident(iid)
     if not inc:
         raise KeyError(iid)
@@ -252,6 +291,7 @@ def draft_handover(iid: str) -> str:
         f"T - call {wf.get('call_received', '?')}, on scene {wf.get('at_scene', '?')}" + (f", left scene {wf['left_scene']}" if wf.get("left_scene") else ""),
         f"M - {inc.get('complaint') or 'not stated'}",
         f"I - {', '.join(p.get('chief_complaints', [])) or 'see record'}" + (f"; ALLERGY: {', '.join(p['allergies'])}" if p.get("allergies") else ""),
+        "H - " + (HX.summary(p.get("history")) or "no medical history recorded"),
         "S - " + (", ".join(f"{k.upper()} {v}" for k, v in latest.items() if k != "pupils") or "no vitals recorded"),
         "T - " + (tx or "no medications") + (("; procedures: " + ", ".join(x["payload"].get("procedure") for x in procs)) if procs else "")
         + (("; withheld: " + ", ".join(x["payload"].get("drug") for x in held)) if held else ""),
@@ -270,6 +310,8 @@ def _summ(name: str, res: dict) -> str:
             parts.append(f"block #{res['block']}: " + ", ".join(e["name"] for e in res["entries"]) + (f" + {len(res['vitals'])} vitals" if res["vitals"] else ""))
         if res.get("needs_confirmation"):
             parts.append("held for confirmation: " + ", ".join(res["held_items"]))
+        if res.get("history_noted"):
+            parts.append("history noted")
         return "; ".join(parts) or res.get("reason", "not logged")
     if name == "check_medication":
         return ("ok" if res.get("safe_to_proceed") else "critical flag") if res.get("recognised") else "unknown drug"
@@ -281,4 +323,8 @@ def _summ(name: str, res: dict) -> str:
         return res["dispatch_id"]
     if name == "verify_audit_chain":
         return "chain valid" if res["valid"] else f"break at #{res['first_bad_seq']}"
+    if name == "choose_hospital":
+        return (res["options"][0]["name"] if res.get("options") else "no hospital") + (f" for {res['condition']}" if res.get("condition") else "")
+    if name == "care_timers":
+        return f"{len(res['timers'])} timers, {sum(1 for t in res['timers'] if t['status'] != 'running')} due"
     return "done"

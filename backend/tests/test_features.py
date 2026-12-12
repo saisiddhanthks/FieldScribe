@@ -28,7 +28,7 @@ def test_login_roles_and_signer(auth_on):
         assert login(c, "emt07", "0000").status_code == 401
         r = login(c, "emt07", "1080")
         assert r.status_code == 200 and r.json()["user"]["role"] == "emt"
-        inc = c.post("/api/incidents", json={"place": "Auth test"}).json()
+        inc = c.post("/api/incidents", json={"place": "Auth test", "destination": "Victoria Hospital"}).json()
         ex = c.post("/api/extract", json={"text": "aspirin 300 mg oral at 10:42"}).json()
         ents = [dict(e, status="confirmed") for e in ex["entities"]]
         s = c.post(f"/api/incidents/{inc['id']}/records", json={"final_text": "x", "signer": "Someone Else", "entries": ents}).json()

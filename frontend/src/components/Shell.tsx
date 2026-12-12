@@ -1,7 +1,7 @@
 import { ReactNode, useEffect, useState } from 'react'
 import { NavLink, useLocation } from 'react-router-dom'
 import { ShieldCheck, Wifi, WifiOff, Menu, X, Lock, LogOut, Volume2, VolumeX, Search, Keyboard } from 'lucide-react'
-import { NAV_GROUPS, pageFor } from '../lib/nav'
+import { hintOf, labelOf, navFor, pageFor } from '../lib/nav'
 import { useCommandUI } from './Command'
 import { useAuth } from './Auth'
 import { ClockBell } from './Clinical'
@@ -19,8 +19,10 @@ export function Shell({ children }: { children: ReactNode }) {
   const loc = useLocation()
   const { user, can, lock, logout, authOn } = useAuth()
   const ui = useCommandUI()
-  const page = pageFor(loc.pathname)
-  useEffect(() => { document.title = `${page?.label || 'FieldScribe'} · FieldScribe` }, [page?.label])
+  const role = user?.role
+  const page = pageFor(loc.pathname, role, can, authOn)
+  const pageLabel = page ? labelOf(page, role) : 'FieldScribe'
+  useEffect(() => { document.title = `${pageLabel} · FieldScribe` }, [pageLabel])
   const [rb, setRb] = useState(readbackOn())
   useEffect(() => { const h = () => setRb(readbackOn()); window.addEventListener('fs:readback', h); return () => window.removeEventListener('fs:readback', h) }, [])
   useEffect(() => setOpen(false), [loc.pathname])
@@ -40,7 +42,8 @@ export function Shell({ children }: { children: ReactNode }) {
   }, [])
   const toggle = async () => {
     const next = !state?.online
-    const r: any = await api.setOnline(next)
+    let r: any
+    try { r = await api.setOnline(next) } catch (e: any) { toast('err', e.message); return }
     toast(next ? 'ok' : 'info', next ? `Back online · ${r.sync?.synced_now ?? 0} items synced to ED hub` : 'Offline mode · records stay signed and queued on this device')
     refresh(); window.dispatchEvent(new Event('fs:refresh'))
   }
@@ -63,18 +66,17 @@ export function Shell({ children }: { children: ReactNode }) {
           </button>
         </div>
         <nav className="flex-1 p-2.5 overflow-auto" aria-label="Main">
-          {NAV_GROUPS.map(g => {
-            const items = g.items.filter(n => !n.right || can(n.right))
-            if (!items.length) return null
+          {navFor(role, can, authOn).map(g => {
+            const items = g.items
             return (
               <div key={g.title} className="mb-3">
                 <div className="px-3 pb-1 text-[12px] text-faint">{g.title}</div>
                 <div className="space-y-0.5">
                   {items.map(n => (
-                    <NavLink key={n.to} to={n.to} end={n.end} title={`${n.hint}  (G then ${n.key.toUpperCase()})`}
+                    <NavLink key={n.to + n.label} to={n.to} end={n.end} title={`${hintOf(n, role)}  (G then ${n.key.toUpperCase()})`}
                       className={({ isActive }) => clsx('group flex items-center gap-3 rounded-md px-3 h-10 text-[15px] transition-colors',
                         isActive ? 'bg-raise text-ink shadow-[inset_2px_0_0_#3ee07f]' : 'text-dim hover:text-ink hover:bg-raise/60')}>
-                      <n.icon size={17} strokeWidth={1.9} />{n.label}
+                      <n.icon size={17} strokeWidth={1.9} />{labelOf(n, role)}
                       <kbd className="kbd ml-auto opacity-0 group-hover:opacity-100 transition-opacity">{n.key.toUpperCase()}</kbd>
                     </NavLink>
                   ))}
@@ -83,6 +85,12 @@ export function Shell({ children }: { children: ReactNode }) {
             )
           })}
         </nav>
+        {authOn && user && (
+          <div className="mx-2.5 mb-2 rounded-md border border-line px-3 py-2 text-[12px] leading-relaxed">
+            <div className="text-dim">{user.role === 'emt' ? 'Crew panel' : user.role === 'ed' ? 'Emergency department panel' : 'Supervisor panel'}</div>
+            <div className="text-faint">{user.role === 'emt' ? 'You see only patients you crew' : user.role === 'ed' ? `Patients coming to ${user.hospital || 'your hospital'}` : 'Whole fleet, users, drills'}</div>
+          </div>
+        )}
         <div className="p-3 border-t border-line text-[12px] text-faint leading-relaxed">
           Team RCB · Virtusa hackathon<br />Synthetic data only · no real PHI
         </div>
@@ -95,7 +103,7 @@ export function Shell({ children }: { children: ReactNode }) {
             <span className="hidden md:inline text-dim">108 Bengaluru Urban</span>
             <span className="hidden md:inline text-faint">/</span>
             {page && <page.icon size={15} className="text-hr shrink-0" />}
-            <span className="hidden sm:inline font-medium truncate">{page?.label}</span>
+            <span className="hidden sm:inline font-medium truncate">{pageLabel}</span>
           </nav>
           <button onClick={ui.openPalette} className="hidden sm:flex lg:hidden btn-ghost h-8 px-2" aria-label="Search"><Search size={16} /></button>
           <div className="ml-auto flex items-center gap-1.5 sm:gap-2.5 min-w-0">
@@ -106,9 +114,9 @@ export function Shell({ children }: { children: ReactNode }) {
               onClick={() => { const v = !rb; setReadback(v); if (v) speak('Read back on', true) }}>
               {rb ? <Volume2 size={15} /> : <VolumeX size={15} />}
             </button>
-            <button onClick={toggle} className={clsx('chip h-8 px-2.5 sm:px-3 text-[13px] border transition-colors whitespace-nowrap',
-              online ? 'text-hr border-hr/40 bg-hr/10' : 'text-warn border-warn/50 bg-warn/10')}
-              title="Toggle connectivity to simulate a dead zone">
+            <button onClick={can('sync') ? toggle : undefined} disabled={!can('sync')} className={clsx('chip h-8 px-2.5 sm:px-3 text-[13px] border transition-colors whitespace-nowrap',
+              online ? 'text-hr border-hr/40 bg-hr/10' : 'text-warn border-warn/50 bg-warn/10', !can('sync') && 'cursor-default')}
+              title={can('sync') ? 'Toggle connectivity to simulate a dead zone' : 'Connection status of this device'}>
               {online ? <Wifi size={14} /> : <WifiOff size={14} />}
               <span className="hidden sm:inline">{state?.down ? 'API unreachable' : online ? 'Online' : 'Offline'}</span>
               {state?.queued ? <span className="num ml-1 px-1.5 rounded bg-black/40">{state.queued}<span className="hidden sm:inline"> queued</span></span> : null}
@@ -125,7 +133,7 @@ export function Shell({ children }: { children: ReactNode }) {
               <div className="flex items-center gap-1 pl-2 border-l border-line">
                 <div className="hidden md:block text-right leading-tight mr-1">
                   <div className="text-[13px] font-medium">{user.name}</div>
-                  <div className="text-[11px] text-dim">{user.role === 'emt' ? 'Ambulance crew' : user.role === 'ed' ? 'Emergency dept' : 'Supervisor'}</div>
+                  <div className="text-[11px] text-dim">{user.role === 'emt' ? 'Ambulance crew' : user.role === 'ed' ? `ED · ${user.hospital || 'hospital not set'}` : 'Supervisor'}</div>
                 </div>
                 <button className="btn-ghost h-8 px-2" onClick={lock} title="Lock now" aria-label="Lock"><Lock size={15} /></button>
                 <button className="btn-ghost h-8 px-2" onClick={logout} title="Sign out" aria-label="Sign out"><LogOut size={15} /></button>

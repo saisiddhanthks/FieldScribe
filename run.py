@@ -10,8 +10,10 @@ BACKEND = ROOT / "backend"
 sys.path.insert(0, str(BACKEND))
 os.chdir(BACKEND)
 
-# use a pre-downloaded offline model if present
-for size in ("large-v3-turbo", "distil-large-v3", "medium", "small", "base", "tiny"):
+# use a pre-downloaded offline model if present. Light first: "small" int8 (~250 MB in memory) balances accuracy
+# and speed on a laptop CPU, "base" is the lite option. The large models are only used if nothing lighter is there
+# (or if FIELDSCRIBE_ASR_MODEL names one).
+for size in ("small", "base", "distil-small.en", "tiny", "medium", "distil-large-v3", "large-v3-turbo"):
     p = BACKEND / "models" / size
     if p.exists() and any(p.iterdir()) and "FIELDSCRIBE_ASR_MODEL" not in os.environ:
         os.environ["FIELDSCRIBE_ASR_MODEL"] = str(p)

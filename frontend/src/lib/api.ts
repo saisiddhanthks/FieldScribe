@@ -25,7 +25,7 @@ export const api = {
   me: () => req('/api/auth/me'),
   changePin: (old: string, pin: string) => req('/api/auth/pin', { method: 'POST', body: JSON.stringify({ old, new: pin }) }),
   adminUsers: () => req<any[]>('/api/admin/users'),
-  adminCreate: (b: { id: string; name: string; role: string; pin: string }) => req('/api/admin/users', { method: 'POST', body: JSON.stringify(b) }),
+  adminCreate: (b: { id: string; name: string; role: string; pin: string; hospital?: string }) => req('/api/admin/users', { method: 'POST', body: JSON.stringify(b) }),
   adminPatch: (id: string, b: any) => req(`/api/admin/users/${id}`, { method: 'PATCH', body: JSON.stringify(b) }),
   healthChecks: () => req('/api/health/checks'),
   destinations: (id: string) => req(`/api/incidents/${id}/destinations`),
@@ -50,12 +50,29 @@ export const api = {
   createIncident: (b: any) => req('/api/incidents', { method: 'POST', body: JSON.stringify(b) }),
   patchIncident: (id: string, b: any) => req(`/api/incidents/${id}`, { method: 'PATCH', body: JSON.stringify(b) }),
   extract: (text: string, incident_id?: string) => req('/api/extract', { method: 'POST', body: JSON.stringify({ text, incident_id }) }),
-  asr: (blob: Blob, language: string = asrLang()) => {
+  asr: (blob: Blob, language: string = asrLang(), lock?: { on: boolean; speakers?: string[]; strictness?: string }) => {
     const fd = new FormData()
-    fd.append('file', blob, 'dictation.webm')
+    fd.append('file', blob, blob.type === 'audio/wav' ? 'dictation.wav' : 'dictation.webm')
     fd.append('language', language)
+    if (lock?.on) {
+      fd.append('voice_lock', '1')
+      fd.append('speakers', (lock.speakers || []).join(','))
+      fd.append('strictness', lock.strictness || 'normal')
+    }
     return req('/api/asr', { method: 'POST', body: fd })
   },
+  voiceStatus: () => req('/api/voice/status'),
+  voiceEnroll: (clips: Blob[]) => {
+    const fd = new FormData()
+    clips.forEach((c, i) => fd.append('files', c, `phrase${i + 1}.wav`))
+    return req('/api/voice/enroll', { method: 'POST', body: fd })
+  },
+  voiceVerify: (clip: Blob) => { const fd = new FormData(); fd.append('file', clip, 'check.wav'); return req('/api/voice/verify', { method: 'POST', body: fd }) },
+  voiceDelete: (uid = 'me') => req(`/api/voice/${uid}`, { method: 'DELETE' }),
+  deviceMic: () => req('/api/device/mic'),
+  openMicSettings: () => req('/api/device/mic/settings', { method: 'POST' }),
+  addHistory: (id: string, statement: string, remove: string[] = [], reason?: string) =>
+    req(`/api/incidents/${id}/history`, { method: 'POST', body: JSON.stringify({ statement, remove, reason }) }),
   asrWarmup: () => req('/api/asr/warmup', { method: 'POST' }),
   sign: (id: string, b: any) => req(`/api/incidents/${id}/records`, { method: 'POST', body: JSON.stringify(b) }),
   handover: (id: string, received_by: string) => req(`/api/incidents/${id}/handover`, { method: 'POST', body: JSON.stringify({ received_by }) }),
@@ -64,8 +81,10 @@ export const api = {
   pdfUrl: (id: string) => `${BASE}/api/incidents/${id}/pdf`,
   hubEdit: (id: string) => req(`/api/incidents/${id}/hub-edit`, { method: 'POST' }),
   ledger: (incident_id?: string) => req<any[]>(`/api/ledger${incident_id ? `?incident_id=${incident_id}` : ''}`),
-  verify: () => req('/api/ledger/verify'),
-  tamper: () => req('/api/ledger/tamper', { method: 'POST' }),
+  verify: (detail = false) => req(`/api/ledger/verify${detail ? '?detail=true' : ''}`),
+  ledgerAll: (limit = 2000) => req<any[]>(`/api/ledger?limit=${limit}`),
+  attacks: () => req('/api/ledger/attacks'),
+  tamper: (mode = 'edit') => req(`/api/ledger/tamper?mode=${mode}`, { method: 'POST' }),
   restore: () => req('/api/ledger/restore', { method: 'POST' }),
   sync: () => req('/api/sync'),
   runSync: () => req('/api/sync/run', { method: 'POST' }),

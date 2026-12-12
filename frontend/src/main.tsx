@@ -1,10 +1,12 @@
-import React, { lazy, Suspense } from 'react'
+import React, { lazy, ReactNode, Suspense } from 'react'
 import ReactDOM from 'react-dom/client'
-import { BrowserRouter, Route, Routes } from 'react-router-dom'
+import { BrowserRouter, Link, Navigate, Route, Routes } from 'react-router-dom'
+import { ShieldOff } from 'lucide-react'
 import './index.css'
 import { Shell } from './components/Shell'
 import { ToastHost } from './components/ui'
-import { AuthGate } from './components/Auth'
+import { AuthGate, useAuth } from './components/Auth'
+import { NAV, visible, type Role } from './lib/nav'
 import { CommandHost } from './components/Command'
 import { Spinner } from './components/ui'
 
@@ -20,6 +22,33 @@ const Device = lazy(() => import('./pages/Device'))
 const Copilot = lazy(() => import('./pages/Copilot'))
 const Settings = lazy(() => import('./pages/Settings'))
 const Mci = lazy(() => import('./pages/Mci'))
+const Shift = lazy(() => import('./pages/Shift'))
+
+/** Each role lands on its own panel: supervisor on the fleet, crew on their shift, ED on inbound patients. */
+function Home() {
+  const { user, authOn } = useAuth()
+  if (!authOn || !user || user.role === 'admin') return <Guard path="/"><Command /></Guard>
+  return <Navigate to={user.home || (user.role === 'ed' ? '/handover' : '/shift')} replace />
+}
+
+/** Page-level access control in the UI. The server enforces the same rights on every request. */
+function Guard({ path, children }: { path: string; children: ReactNode }) {
+  const { user, can, authOn } = useAuth()
+  const items = NAV.filter(n => n.to === path)
+  const ok = !items.length || items.some(n => visible(n, user?.role as Role, can, authOn))
+  if (ok) return <>{children}</>
+  return (
+    <div className="h-[60vh] flex items-center justify-center">
+      <div className="panel p-6 max-w-md text-center">
+        <ShieldOff size={36} className="mx-auto text-warn mb-2" />
+        <div className="font-num text-[26px] font-semibold">Not part of your panel</div>
+        <p className="text-dim mt-1.5 text-[14px]">Your role ({user?.role === 'emt' ? 'ambulance crew' : user?.role === 'ed' ? 'emergency department' : user?.role}) can’t open this page.
+          The server refuses its data too, so nothing is hidden behind it.</p>
+        <Link to="/" className="btn-pri mt-4 inline-flex">Go to my panel</Link>
+      </div>
+    </div>
+  )
+}
 
 // Installable app: keep the browser's install prompt so Settings and the command bar can offer it
 window.addEventListener('beforeinstallprompt', (e: any) => {
@@ -41,19 +70,20 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
         <Shell>
           <Suspense fallback={<div className="h-[60vh] flex items-center justify-center text-dim gap-2"><Spinner />Loading…</div>}>
           <Routes>
-            <Route path="/" element={<Command />} />
-            <Route path="/capture" element={<Capture />} />
-            <Route path="/copilot" element={<Copilot />} />
-            <Route path="/incidents" element={<Incidents />} />
-            <Route path="/incidents/:id" element={<IncidentDetail />} />
-            <Route path="/handover" element={<Handover />} />
-            <Route path="/audit" element={<Audit />} />
-            <Route path="/lab" element={<Lab />} />
-            <Route path="/lexicon" element={<Lexicon />} />
-            <Route path="/device" element={<Device />} />
+            <Route path="/" element={<Home />} />
+            <Route path="/shift" element={<Guard path="/shift"><Shift /></Guard>} />
+            <Route path="/capture" element={<Guard path="/capture"><Capture /></Guard>} />
+            <Route path="/copilot" element={<Guard path="/copilot"><Copilot /></Guard>} />
+            <Route path="/incidents" element={<Guard path="/incidents"><Incidents /></Guard>} />
+            <Route path="/incidents/:id" element={<Guard path="/incidents"><IncidentDetail /></Guard>} />
+            <Route path="/handover" element={<Guard path="/handover"><Handover /></Guard>} />
+            <Route path="/audit" element={<Guard path="/audit"><Audit /></Guard>} />
+            <Route path="/lab" element={<Guard path="/lab"><Lab /></Guard>} />
+            <Route path="/lexicon" element={<Guard path="/lexicon"><Lexicon /></Guard>} />
+            <Route path="/device" element={<Guard path="/device"><Device /></Guard>} />
             <Route path="/settings" element={<Settings />} />
-            <Route path="/mci" element={<Mci />} />
-            <Route path="*" element={<Command />} />
+            <Route path="/mci" element={<Guard path="/mci"><Mci /></Guard>} />
+            <Route path="*" element={<Home />} />
           </Routes>
           </Suspense>
         </Shell>

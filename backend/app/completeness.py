@@ -31,6 +31,9 @@ def check(inc: dict) -> dict:
     item("age_sex", "Age and sex", p.get("age") is not None and p.get("sex"), hint="e.g. '45 year old male'")
     item("allergies", "Allergy status (or NKDA)", p.get("allergies_status") or p.get("allergies"), hint="say 'no known allergies' or 'allergic to …'")
     item("complaint", "Chief complaint / mechanism", inc.get("complaint") or p.get("chief_complaints"))
+    hx = p.get("history") or {}
+    item("history", "Past history and regular medicines", any(hx.get(k) for k in ("conditions", "negatives", "medications", "procedures", "none_known")),
+         "recommended", "'known diabetic on metformin', 'no past history', 'took aspirin at home'")
     item("triage", "Triage category", inc.get("triage") or p.get("triage"), hint="'triage red / yellow / green'")
     item("vitals_core", "First set of vitals (HR, BP, SpO₂)", all(_has_vital(vit, n) for n in ("hr", "bp", "spo2")),
          hint="'bp 130/80, pulse 96, spo2 97'")

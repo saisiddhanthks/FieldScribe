@@ -4,7 +4,7 @@ import { Lock, Delete, ShieldCheck, UserRound, Stethoscope, KeyRound, Loader2 } 
 import clsx from 'clsx'
 import { api } from '../lib/api'
 
-type User = { id: string; name: string; role: 'emt' | 'ed' | 'admin'; rights: string[] }
+export type User = { id: string; name: string; role: 'emt' | 'ed' | 'admin'; rights: string[]; hospital?: string | null; home?: string }
 const Ctx = createContext<{ user: User | null; can: (r: string) => boolean; lock: () => void; logout: () => void; authOn: boolean }>({
   user: null, can: () => true, lock: () => {}, logout: () => {}, authOn: false,
 })
