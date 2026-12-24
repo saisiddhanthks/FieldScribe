@@ -192,7 +192,7 @@ export default function Command() {
 }
 
 function ActiveCard({ inc, route }: { inc: any; route?: any }) {
-  const { data } = useFetch(() => api.incident(inc.id), [inc.id, inc.updated_at])
+  const { data } = useFetch(() => api.incident(inc.id), [inc.id, inc.updated_at], 30000)
   const vit = data?.vitals || []
   const last = (n: string) => [...vit].reverse().find((v: any) => v.name === n)?.value
   const hr = Number(last('hr')) || 0
@@ -201,7 +201,7 @@ function ActiveCard({ inc, route }: { inc: any; route?: any }) {
     <Link to={`/incidents/${inc.id}`} className="block rounded-lg border border-line bg-black hover:border-line2 transition-colors overflow-hidden">
       <div className="flex items-start justify-between gap-2 px-3.5 pt-3">
         <div className="min-w-0">
-          <div className="flex items-center gap-2"><Triage t={inc.triage} /><Status s={inc.status} /></div>
+          <div className="flex items-center gap-2"><Triage t={inc.triage} sev={inc.severity} /><Status s={inc.status} /></div>
           <div className="mt-1.5 font-medium truncate">{inc.complaint || 'Assessment in progress'}</div>
           <div className="text-[13px] text-dim truncate">{inc.vehicle} · {inc.place}</div>
         </div>

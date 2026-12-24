@@ -260,7 +260,7 @@ RULES = [
     ("GET", r"^/api/analytics$", "fleet"),
     ("GET", r"^/api/eval", "lab"), ("POST", r"^/api/wer$", "lab"),
     ("GET", r"^/api/health/checks$", "device"), ("GET", r"^/api/tls/status$", "device"),
-    ("GET", r"^/api/ledger", "ledger"),
+    ("GET", r"^/api/ledger/doses$", "admin"), ("GET", r"^/api/ledger", "ledger"),
     ("GET", r"^/api/voice/", "voice"), ("POST", r"^/api/voice/", "voice"), ("DELETE", r"^/api/voice/", "voice"),
     ("POST", r"^/api/asr(/warmup)?$", "capture"),
     ("POST", r"^/api/incidents$", "capture"), ("PATCH", r"^/api/incidents/[^/]+$", "capture"),
@@ -296,13 +296,14 @@ def can(right: str) -> bool:
 
 def sees(inc: dict, user: dict | None = None) -> bool:
     """Can this user see this incident? Internal calls (no signed-in user in the request context) see everything.
-    Crew: incidents they are crewing, plus casualties on a mass-casualty board. ED: patients coming to, or
+    Crew: incidents they are crewing, plus casualties on a mass-casualty board while that board is open. ED: patients coming to, or
     handed over at, their own hospital. Supervisor: everything."""
     u = user if user is not None else CURRENT.get()
     if u is None or "all_incidents" in u.get("rights", []):
         return True
     if u["role"] == "emt":
-        return inc.get("crew") == u["name"] or bool(inc.get("mci_id")) or u["id"] in db.jload(inc.get("team"), [])
+        return inc.get("crew") == u["name"] or u["id"] in db.jload(inc.get("team"), []) or \
+            bool(inc.get("mci_id") and db.q1("SELECT 1 x FROM mci_events WHERE id=? AND closed_at IS NULL", (inc["mci_id"],)))
     if u["role"] == "ed":
         h = (u.get("hospital") or "").strip().lower()
         return bool(h) and ((inc.get("destination") or "").strip().lower() == h or inc.get("handover_by") == u["name"])

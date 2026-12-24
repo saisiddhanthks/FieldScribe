@@ -144,6 +144,60 @@ def append(event_type: str, incident_id: str | None, payload: dict, signer: str,
         return _do(c)
 
 
+_FIELDS = ("drug", "procedure", "dose", "unit", "route", "time", "rate", "device", "site", "energy")
+
+
+def signed_entries(rows: list[dict]) -> dict[str, dict]:
+    """Replay the chain: what every clinical entry must say according to the signed blocks. {entry_id: {seq, fields, status}}"""
+    out: dict[str, dict] = {}
+    for r in rows:
+        if r["event_type"] not in ("RECORD_SIGNED", "ENTRY_AMENDED", "ENTRY_VOIDED"):
+            continue
+        p = db.jload(r["payload"], {}) or {}
+        if r["event_type"] == "RECORD_SIGNED":
+            for e in p.get("entries", []):
+                out[e["id"]] = {"seq": r["seq"], "name": e.get("name"), "fields": dict(e.get("fields") or {}), "status": e.get("status")}
+        elif r["event_type"] == "ENTRY_AMENDED" and p.get("original") in out:
+            old = out[p["original"]]
+            f = dict(old["fields"])
+            f.update({k: v.get("to") for k, v in (p.get("changes") or {}).items()})
+            out[p["replacement"]] = {"seq": r["seq"], "name": p.get("name"), "fields": f, "status": p.get("status")}
+            old["status"] = "superseded"
+        elif r["event_type"] == "ENTRY_VOIDED" and p.get("entry") in out:
+            out[p["entry"]]["status"] = "voided"
+    return out
+
+
+def _n(x):
+    return f"{x:g}" if isinstance(x, float) else x
+
+
+def record_mismatches(rows: list[dict]) -> dict[int, list[str]]:
+    """Compare the patient record people read with what was signed. Catches someone editing the record itself and leaving the
+    ledger alone, which a hash chain on its own can never notice."""
+    want = signed_entries(rows)
+    bad: dict[int, list[str]] = {}
+    seen = set()
+    for e in db.q("SELECT id, name, payload, status FROM entries"):
+        w = want.get(e["id"])
+        seen.add(e["id"])
+        if not w:
+            continue                         # its block is missing: the chain checks above already report that
+        have = db.jload(e["payload"], {}) or {}
+        for k in _FIELDS:
+            a, b = have.get(k), w["fields"].get(k)
+            if a in ("", None) and b in ("", None):
+                continue
+            if a != b:
+                bad.setdefault(w["seq"], []).append(f"patient record altered: {w['name']} {k} shows {_n(a)}, but {_n(b)} was signed")
+        if w["status"] and e["status"] != w["status"]:
+            bad.setdefault(w["seq"], []).append(f"patient record altered: {w['name']} shows {e['status']}, but {w['status']} was signed")
+    for eid, w in want.items():
+        if eid not in seen:
+            bad.setdefault(w["seq"], []).append(f"patient record altered: {w['name']} was signed but has been removed from the record")
+    return bad
+
+
 def verify(incident_id: str | None = None, detail: bool = False) -> dict:
     """Replay the chain. Per block: payload hash, header hash, Ed25519 signature, link to the previous block and an
     unbroken sequence; then the signed head checkpoint (blocks cut off the end)."""
@@ -151,6 +205,7 @@ def verify(incident_id: str | None = None, detail: bool = False) -> dict:
     pub: Ed25519PublicKey = key().public_key()
     prev = GENESIS
     prev_seq = 0
+    altered = record_mismatches(rows)
     problems = []
     checks = []
     for r in rows:
@@ -174,6 +229,8 @@ def verify(incident_id: str | None = None, detail: bool = False) -> dict:
         except (InvalidSignature, ValueError):
             c["signature"] = False
             issues.append("signature invalid (block re-written without the device key)")
+        c["record"] = r["seq"] not in altered
+        issues += altered.get(r["seq"], [])
         if issues:
             problems.append({"seq": r["seq"], "event_type": r["event_type"], "incident_id": r["incident_id"], "issues": issues})
         if detail:
@@ -210,6 +267,7 @@ def verify(incident_id: str | None = None, detail: bool = False) -> dict:
 
 ATTACKS = {
     "edit": "Change a signed dose (x10) straight in the database",
+    "record": "Change a dose in the patient record and leave the ledger alone",
     "rehash": "Change a dose and recompute its hashes to cover the tracks",
     "signer": "Change who signed a block",
     "delete": "Delete a signed block from the middle of the chain",
@@ -241,20 +299,40 @@ def _backup(c, row):
     c.execute("INSERT OR IGNORE INTO tamper_rows(seq,row) VALUES(?,?)", (row["seq"], json.dumps(dict(row))))
 
 
-def _bump_dose(payload: dict) -> str:
-    for item in payload.get("entries", []):
-        f = item.get("fields") or item
-        if isinstance(f, dict) and isinstance(f.get("dose"), (int, float)):
-            f["dose"] = float(f["dose"]) * 10
-            return f"{item.get('name', 'entry')} dose {f['dose'] / 10:g} -> {f['dose']:g}"
-    payload["tampered"] = True
-    return "payload field added"
+def signed_doses(limit: int = 80) -> list[dict]:
+    """Every signed dose a drill can attack, newest first."""
+    rows = db.q("SELECT l.seq, l.ts, l.payload, l.incident_id, i.dispatch_id FROM ledger l LEFT JOIN incidents i ON i.id=l.incident_id "
+                "WHERE l.event_type='RECORD_SIGNED' ORDER BY l.seq DESC LIMIT 200")
+    live = {r["id"] for r in db.q("SELECT id FROM entries WHERE status='confirmed'")}
+    out = []
+    for r in rows:
+        for e in (db.jload(r["payload"], {}) or {}).get("entries", []):
+            f = e.get("fields") or {}
+            if isinstance(f.get("dose"), (int, float)) and e["id"] in live:
+                out.append({"seq": r["seq"], "entry_id": e["id"], "name": e.get("name"), "dose": f["dose"], "unit": f.get("unit"), "time": f.get("time"),
+                            "ts": r["ts"], "incident_id": r["incident_id"], "dispatch_id": r["dispatch_id"]})
+    return out[:limit]
 
 
-def tamper(seq: int | None = None, mode: str = "edit") -> dict:
+def tamper(seq: int | None = None, mode: str = "edit", entry_id: str | None = None, dose: float | None = None) -> dict:
     """Demo only: change history the way an insider with database access might, so verification can catch it."""
     if mode not in ATTACKS:
         return {"ok": False, "error": f"unknown attack {mode}"}
+    if mode in ("edit", "record", "rehash") and not entry_id:
+        doses = [d for d in signed_doses() if seq is None or d["seq"] == seq]
+        if not doses:
+            return {"ok": False, "error": "No signed dose to attack yet. Sign a record that has a drug dose first."}
+        last = (db.q1("SELECT MAX(seq) m FROM ledger") or {}).get("m")
+        entry_id = next((d for d in doses if d["seq"] != last), doses[0])["entry_id"]
+    if entry_id:
+        hit = next((d for d in signed_doses(2000) if d["entry_id"] == entry_id), None)
+        if not hit:
+            return {"ok": False, "error": "That dose is not in a signed record"}
+        seq = hit["seq"]
+        dose = hit["dose"] * 10 if dose is None else float(dose)
+        if dose == hit["dose"]:
+            return {"ok": False, "error": f"Enter a dose different from the signed one ({hit['dose']:g} {hit['unit'] or ''})"}
+    db.set_setting("drill", str(int(db.setting("drill", "0") or 0) + 1))
     with db.tx() as c:
         row = _target(c, seq)
         if not row:
@@ -277,7 +355,19 @@ def tamper(seq: int | None = None, mode: str = "edit") -> dict:
             c.execute("UPDATE ledger SET signer=? WHERE seq=?", ("Someone Else", row["seq"]))
             return {"ok": True, "mode": mode, "seq": row["seq"], "change": f"signer '{row['signer']}' -> 'Someone Else'"}
         payload = json.loads(row["payload"])
-        change = _bump_dose(payload)
+        item = next(e for e in payload["entries"] if e["id"] == entry_id)
+        old = item["fields"]["dose"]
+        change = f"{item.get('name')} {old:g} {item['fields'].get('unit') or ''} changed to {dose:g} {item['fields'].get('unit') or ''}"
+        extra = {"entry_id": entry_id, "name": item.get("name"), "unit": item["fields"].get("unit"), "before": old, "after": dose, "incident_id": row["incident_id"]}
+        item["fields"]["dose"] = dose
+        # the dose people read on the incident page is changed too, exactly as an insider would want
+        if mode in ("record", "edit", "rehash"):
+            ent = c.execute("SELECT payload FROM entries WHERE id=?", (entry_id,)).fetchone()
+            c.execute("CREATE TABLE IF NOT EXISTS tamper_entries (id TEXT PRIMARY KEY, payload TEXT)")
+            c.execute("INSERT OR IGNORE INTO tamper_entries(id,payload) VALUES(?,?)", (entry_id, ent["payload"]))
+            c.execute("UPDATE entries SET payload=? WHERE id=?", (json.dumps({**json.loads(ent["payload"]), "dose": dose}), entry_id))
+        if mode == "record":
+            return {"ok": True, "mode": mode, "seq": row["seq"], "change": change + " in the patient record", **extra}
         raw = canonical(payload).decode()
         if mode == "edit":
             c.execute("UPDATE ledger SET payload=? WHERE seq=?", (raw, row["seq"]))
@@ -287,10 +377,11 @@ def tamper(seq: int | None = None, mode: str = "edit") -> dict:
                                         row.get("signer"), row.get("hv"))))
             c.execute("UPDATE ledger SET payload=?, payload_hash=?, hash=? WHERE seq=?", (raw, ph, h, row["seq"]))
             change += ", hashes recomputed"
-    return {"ok": True, "mode": mode, "seq": row["seq"], "change": change}
+    return {"ok": True, "mode": mode, "seq": row["seq"], "change": change, **extra}
 
 
 def restore() -> dict:
+    db.set_setting("drill", str(int(db.setting("drill", "0") or 0) + 1))
     with db.tx() as c:
         c.execute("CREATE TABLE IF NOT EXISTS tamper_rows (seq INTEGER PRIMARY KEY, row TEXT)")
         n = 0
@@ -305,4 +396,9 @@ def restore() -> dict:
             c.execute(f"INSERT OR REPLACE INTO ledger({','.join(cols)}) VALUES({','.join('?' * len(cols))})", tuple(row[k] for k in cols))
             n += 1
         c.execute("DELETE FROM tamper_rows")
+        c.execute("CREATE TABLE IF NOT EXISTS tamper_entries (id TEXT PRIMARY KEY, payload TEXT)")
+        for r in c.execute("SELECT * FROM tamper_entries").fetchall():
+            c.execute("UPDATE entries SET payload=? WHERE id=?", (r["payload"], r["id"]))
+            n += 1
+        c.execute("DELETE FROM tamper_entries")
     return {"ok": True, "restored": n}

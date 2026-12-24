@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { Mic, MicOff, Settings2, RefreshCw, CheckCircle2, AlertTriangle, Loader2, UserCheck, Users } from 'lucide-react'
 import clsx from 'clsx'
 import { api } from '../lib/api'
-import { PcmRecorder, explainMicError, micPermission, type MicProblem, type RecResult } from '../lib/audio'
+import { PcmRecorder, explainMicError, micChoice, micPermission, setMicChoice, type MicProblem, type RecResult } from '../lib/audio'
 
 /** Start/stop recording with a live waveform, and plain-language problems when the microphone fails. */
 export function useRecorder() {
@@ -11,13 +11,21 @@ export function useRecorder() {
   const [secs, setSecs] = useState(0)
   const [level, setLevel] = useState(0)
   const [problem, setProblem] = useState<MicProblem | null>(null)
+  const [silent, setSilent] = useState(false)
+  const [label, setLabel] = useState('')
   const raf = useRef(0)
   const canvas = useRef<HTMLCanvasElement | null>(null)
 
+  const heard = useRef(0)
   const loop = () => {
     const r = rec.current
     if (!r?.recording) return
-    setLevel(r.level())
+    const lv = r.level()
+    setLevel(lv)
+    // say so while they are still speaking, not after a minute of recorded silence
+    if (lv > 0.0008) heard.current = Date.now()
+    const quiet = Date.now() - heard.current > 3500
+    setSilent(quiet)
     setSecs(Math.floor((Date.now() - r.started) / 1000))
     const c = canvas.current
     if (c && r.analyser) {
@@ -41,6 +49,8 @@ export function useRecorder() {
       return false
     }
     rec.current = r
+    heard.current = Date.now()
+    setLabel(r.label); setSilent(false)
     setOn(true); setSecs(0)
     raf.current = requestAnimationFrame(loop)
     return true
@@ -49,12 +59,14 @@ export function useRecorder() {
     cancelAnimationFrame(raf.current)
     const r = rec.current
     rec.current = null
-    setOn(false); setLevel(0)
+    setOn(false); setLevel(0); setSilent(false)
+    const c = canvas.current
+    c?.getContext('2d')?.clearRect(0, 0, c.width, c.height)
     if (!r) return null
     return r.stop()
   }, [])
   useEffect(() => () => { cancelAnimationFrame(raf.current); rec.current?.cancel() }, [])
-  return { on, secs, level, problem, setProblem, start, stop, canvas }
+  return { on, secs, level, silent, label, problem, setProblem, start, stop, canvas }
 }
 
 export function MicProblemCard({ problem, onRetry }: { problem: MicProblem; onRetry?: () => void }) {
@@ -74,6 +86,26 @@ export function MicProblemCard({ problem, onRetry }: { problem: MicProblem; onRe
       </div>
       {opened === false && <p className="text-[12px] text-faint mt-1">Couldn’t open it from here. Press Windows key, type “microphone privacy”, and open it.</p>}
     </div>
+  )
+}
+
+/** Pick the microphone. Laptops often list a dead virtual or Bluetooth input as the default. */
+export function MicPicker({ disabled }: { disabled?: boolean }) {
+  const [devs, setDevs] = useState<MediaDeviceInfo[]>([])
+  const [id, setId] = useState(micChoice())
+  useEffect(() => {
+    const load = () => navigator.mediaDevices?.enumerateDevices().then(d => setDevs(d.filter(x => x.kind === 'audioinput' && x.deviceId && x.label && !['default', 'communications'].includes(x.deviceId)))).catch(() => {})
+    const sync = () => { setId(micChoice()); load() }
+    load()
+    navigator.mediaDevices?.addEventListener?.('devicechange', load); window.addEventListener('fs:mic', sync)
+    return () => { navigator.mediaDevices?.removeEventListener?.('devicechange', load); window.removeEventListener('fs:mic', sync) }
+  }, [disabled])
+  if (devs.length < 2) return null
+  return (
+    <select className="input h-8 py-0 w-auto max-w-[260px] text-[13px]" value={devs.some(d => d.deviceId === id) ? id : ''} disabled={disabled} aria-label="Microphone"
+      onChange={e => { setId(e.target.value); setMicChoice(e.target.value) }}>
+      <option value="">Default microphone</option>{devs.map(d => <option key={d.deviceId} value={d.deviceId}>{d.label}</option>)}
+    </select>
   )
 }
 
@@ -116,7 +148,8 @@ export function MicCheck() {
       {result && result.peak < 0.02 && <p className="text-[13px] text-warn">Almost silent. Check the microphone isn’t muted and is the default input in Windows Sound settings.</p>}
       {result && result.peak >= 0.02 && <p className="text-[13px] text-hr">The microphone works. Dictation is ready.</p>}
       {r.problem && <MicProblemCard problem={r.problem} onRetry={test} />}
-      <button className="btn-pri" onClick={test} disabled={r.on}>{r.on ? <><Loader2 size={15} className="animate-spin" />Listening… {3 - r.secs}s</> : <><Mic size={15} />Test microphone</>}</button>
+      <div className="flex flex-wrap items-center gap-2"><MicPicker disabled={r.on} />
+      <button className="btn-pri" onClick={test} disabled={r.on}>{r.on ? <><Loader2 size={15} className="animate-spin" />Listening… {3 - r.secs}s</> : <><Mic size={15} />Test microphone</>}</button></div>
     </div>
   )
 }

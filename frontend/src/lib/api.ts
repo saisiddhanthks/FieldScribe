@@ -84,8 +84,13 @@ export const api = {
   verify: (detail = false) => req(`/api/ledger/verify${detail ? '?detail=true' : ''}`),
   ledgerAll: (limit = 2000) => req<any[]>(`/api/ledger?limit=${limit}`),
   attacks: () => req('/api/ledger/attacks'),
-  tamper: (mode = 'edit') => req(`/api/ledger/tamper?mode=${mode}`, { method: 'POST' }),
+  tamper: (mode = 'edit', entry_id?: string, dose?: number) =>
+    req(`/api/ledger/tamper?mode=${mode}${entry_id ? `&entry_id=${entry_id}` : ''}${dose != null ? `&dose=${dose}` : ''}`, { method: 'POST' }),
   restore: () => req('/api/ledger/restore', { method: 'POST' }),
+  changes: () => req<{ rev: string }>('/api/changes'),
+  qr: (id: string) => req(`/api/incidents/${id}/qr`),
+  signedDoses: () => req<any[]>('/api/ledger/doses'),
+  mciAddMany: (eid: string, counts: Record<string, number>, note = '') => req(`/api/mci/${eid}/casualties`, { method: 'POST', body: JSON.stringify({ counts, note }) }),
   sync: () => req('/api/sync'),
   runSync: () => req('/api/sync/run', { method: 'POST' }),
   setOnline: (online: boolean) => req('/api/settings/online', { method: 'POST', body: JSON.stringify({ online }) }),
@@ -112,6 +117,12 @@ export const api = {
   agentConfirm: (pending: any, signer?: string) => req('/api/agent/confirm', { method: 'POST', body: JSON.stringify({ pending, signer }) }),
 }
 
+/** Dates are always shown with the time: a record read tomorrow must still make sense. */
+export const fmtDT = (iso?: string | null, secs = false) => iso ? new Date(iso).toLocaleString('en-GB', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', ...(secs ? { second: '2-digit' } : {}) } as any) : '—'
+export const fmtShort = (iso?: string | null) => iso ? new Date(iso).toLocaleString('en-GB', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : '—'
+export const fmtDay = (iso?: string | null) => iso ? new Date(iso).toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }) : ''
+export const fmtTime = (iso?: string | null) => iso ? new Date(iso).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }) : '--:--'
+
 export function download(name: string, data: any) {
   const blob = new Blob([typeof data === 'string' ? data : JSON.stringify(data, null, 2)], { type: 'application/json' })
   const a = document.createElement('a')
@@ -122,7 +133,7 @@ export function download(name: string, data: any) {
 }
 
 export const STATUS_LABEL: Record<string, string> = {
-  on_scene: 'On scene', transporting: 'Transporting', handed_over: 'Handed over', closed: 'Closed',
+  on_scene: 'On scene', transporting: 'Transported', handed_over: 'Handed over', closed: 'Closed',
 }
 export const TRIAGE_COLOR: Record<string, string> = {
   RED: '#ff4b4b', YELLOW: '#f3cf3a', GREEN: '#3ee07f', BLACK: '#8a979f', UNTRIAGED: '#55626b',

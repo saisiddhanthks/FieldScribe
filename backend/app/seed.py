@@ -4,7 +4,7 @@ from __future__ import annotations
 import random
 from datetime import timedelta
 
-from . import audit, db, services
+from . import audit, db, hub, services
 from .nlp.ner import extract
 
 SCENARIOS = [
@@ -52,9 +52,11 @@ def _fmt(dt):
 
 def seed(reset: bool = False) -> None:
     if reset:
-        db.reset()
-        audit.clear_checkpoint()          # a deliberate demo reset starts a new chain
-        db.get()
+        with services._SYNC:                  # never while a sync is half-way
+            db.reset()
+            audit.clear_checkpoint()          # a deliberate demo reset starts a new chain
+            hub.reset_local()
+            db.get()
     random.seed(108)
     db.set_setting("online", "1")
     db.set_setting("manual_baseline_s", "210")
@@ -82,7 +84,7 @@ def seed(reset: bool = False) -> None:
                 "source": source, "asr_text": asr_text, "final_text": text, "capture_ms": random.randint(24000, 62000),
                 "signer": inc["crew"], "entries": ents, "vitals": r["vitals"], "patient": r["patient"],
                 "workflow": r["workflow"], "alerts": r["alerts"], "stats": r["stats"],
-            }, ts=times[min(2 + k * 2, 5)] + timedelta(minutes=k * 4 if k > 1 else 0))
+            }, ts=min(now, times[min(2 + k * 2, 5)] + timedelta(minutes=k * 4 if k > 1 else 0)))
         if sc["status"] != "on_scene":
             services.update_incident(inc["id"], {"status": "transporting"}, inc["crew"], ts=times[5])
         if sc["status"] == "handed_over":
@@ -90,13 +92,8 @@ def seed(reset: bool = False) -> None:
             services.handover(inc["id"], {"Victoria Hospital": "Dr. A. Rao (ED)", "Jayadeva Institute of Cardiology": "Dr. K. Menon (ED)"}
                               .get(sc["dest"], "Dr. S. Patil (ED)"),
                               ts=times[5] + timedelta(minutes=random.randint(14, 26)))
-    # first 6 incidents synced; the two live ones keep items queued to show offline buffering
-    services.run_sync()
     db.set_setting("online", "1")
-    live = [i["id"] for i in services.list_incidents() if i["status"] in ("on_scene", "transporting")]
-    with db.tx() as c:
-        for iid in live:
-            c.execute("UPDATE outbox SET status='queued', synced_at=NULL WHERE incident_id=? AND kind='record'", (iid,))
+    services.run_sync()
 
 
 def _asr_like(text: str) -> str:

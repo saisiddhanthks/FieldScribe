@@ -13,7 +13,9 @@ OPIOID_NSAID = {"Morphine", "Fentanyl", "Tramadol", "Diclofenac", "Ketamine"}
 BENZO = {"Midazolam", "Diazepam"}
 
 
-def _at(inc: dict, hhmm: str | None, fallback: str | None = None) -> datetime | None:
+def _at(inc: dict, hhmm: str | None, fallback: str | None = None, at: str | None = None) -> datetime | None:
+    if at:                       # entries and vitals already carry their full date and time
+        return datetime.fromisoformat(at).astimezone()
     base = datetime.fromisoformat(inc["created_at"]).astimezone()
     if hhmm:
         try:
@@ -53,26 +55,26 @@ def timers(inc: dict, now: datetime | None = None) -> list[dict]:
         if crit_min is not None and el >= crit_min:
             status, sev = "overdue", "critical"
         out.append({"id": f"{inc['id']}:{tid}", "incident_id": inc["id"], "vehicle": inc.get("vehicle"), "label": label,
-                    "started": started.strftime("%H:%M"), "elapsed_min": round(el, 1),
+                    "started": started.strftime("%d %b, %H:%M"), "elapsed_min": round(el, 1),
                     "due_in_min": round(due_min - el, 1) if due_min is not None else None,
                     "status": status, "severity": sev, "message": message})
 
     # 1) vitals recheck by triage
     if vit:
-        last = max((_at(inc, v.get("time"), v.get("created_at")) for v in vit), default=None)
+        last = max((_at(inc, v.get("time"), v.get("created_at"), v.get("at")) for v in vit), default=None)
         every = RECHECK_MIN.get(triage, 10)
         add("vitals", f"Recheck vitals (every {every} min, {triage.lower() or 'untriaged'})", last, due_min=every, repeat=True,
             message=f"Vitals last recorded at {last.strftime('%H:%M') if last else '?'}; repeat HR, BP, SpO2 now")
     # 2) tourniquet time
     for e in ents:
         if e["kind"] == "procedure" and (e["payload"].get("device") == "tourniquet" or "tourniquet" in (e.get("original") or {}).get("procedure", "").lower()):
-            add(f"tq:{e['id']}", "Tourniquet on", _at(inc, e["payload"].get("time"), e["created_at"]), warn_min=60, crit_min=120,
+            add(f"tq:{e['id']}", "Tourniquet on", _at(inc, e["payload"].get("time"), e["created_at"], e.get("at")), warn_min=60, crit_min=120,
                 message="Note tourniquet time on handover; over 2 hours risks limb damage")
     # 3) repeat-dose windows
     for e in ents:
         if e["kind"] != "medication" or e["status"] == "withheld":
             continue
-        t = _at(inc, e["payload"].get("time"), e["created_at"])
+        t = _at(inc, e["payload"].get("time"), e["created_at"], e.get("at"))
         if e["name"] == "Adrenaline" and e["payload"].get("route") == "IM":
             add(f"adr:{e['id']}", "Adrenaline IM: reassess for repeat dose", t, due_min=5,
                 message="If no improvement after 5 minutes, repeat dose per protocol")
@@ -87,12 +89,12 @@ def timers(inc: dict, now: datetime | None = None) -> list[dict]:
     # 4) CPR cycles
     cpr = [e for e in ents if e["name"] == "Cardiopulmonary resuscitation"]
     if cpr and "rosc" not in " ".join((r.get("final_text") or "").lower() for r in inc.get("records", [])):
-        t = _at(inc, cpr[-1]["payload"].get("time"), cpr[-1]["created_at"])
+        t = _at(inc, cpr[-1]["payload"].get("time"), cpr[-1]["created_at"], cpr[-1].get("at"))
         if t:
             el = (now - t).total_seconds() / 60
             nxt = 2 - (el % 2)
             out.append({"id": f"{inc['id']}:cpr", "incident_id": inc["id"], "vehicle": inc.get("vehicle"), "label": "CPR: rhythm check / swap compressor",
-                        "started": t.strftime("%H:%M"), "elapsed_min": round(el, 1), "due_in_min": round(nxt, 1),
+                        "started": t.strftime("%d %b, %H:%M"), "elapsed_min": round(el, 1), "due_in_min": round(nxt, 1),
                         "status": "due" if nxt < 0.25 else "running", "severity": "warning" if nxt < 0.25 else "info",
                         "message": "2-minute cycle"})
     # 5) golden hour for time-critical conditions

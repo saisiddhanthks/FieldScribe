@@ -138,9 +138,10 @@ def test_postgres_hub(monkeypatch):
         st = hub.status()
         assert st["ok"] and st["engine"] == "postgresql" and st["items"] >= 1
         c.post(f"/api/incidents/{inc['id']}/hub-edit")
-        c.patch(f"/api/incidents/{inc['id']}", json={"triage": "RED"})
+        c.patch(f"/api/incidents/{inc['id']}", json={"destination": "NIMHANS"})
         r2 = c.post("/api/sync/run").json()
         assert r2["conflicts_now"] >= 1
+        c.post("/api/sync/run")              # sends the block that recorded the hospital's change
         # idempotent: re-running sync with nothing queued keeps counts stable
         n = hub.status()["items"]
         c.post("/api/sync/run")

@@ -294,10 +294,17 @@ def access(iid: str) -> list[dict]:
 
 # ----------------------------------------------------------------------------- mass-casualty incident
 
-def mci_active() -> dict | None:
-    ev = db.q1("SELECT * FROM mci_events WHERE closed_at IS NULL ORDER BY started_at DESC LIMIT 1")
-    if not ev:
-        return None
+def mci_events() -> list[dict]:
+    """Every open mass-casualty incident, newest first. Two can run at once (a bus crash and a fire)."""
+    return [_board(ev) for ev in db.q("SELECT * FROM mci_events WHERE closed_at IS NULL ORDER BY started_at DESC, rowid DESC")]
+
+
+def mci_active(eid: str | None = None) -> dict | None:
+    evs = mci_events()
+    return next((e for e in evs if e["id"] == eid), None) if eid else (evs[0] if evs else None)
+
+
+def _board(ev: dict) -> dict:
     pts = db.q("SELECT id, dispatch_id, mci_tag, triage, complaint, status, destination, created_at, patient FROM incidents "
                "WHERE mci_id=? ORDER BY created_at", (ev["id"],))
     for p in pts:
@@ -308,15 +315,28 @@ def mci_active() -> dict | None:
 
 
 def mci_start(name: str, place: str, actor: str, lat=None, lng=None) -> dict:
-    if mci_active():
-        raise ValueError("A mass-casualty incident is already active. Close it before starting another.")
+    name, place = (name or "Mass casualty incident").strip()[:80], (place or "").strip()[:120]
+    open_now = db.q("SELECT name, place, code FROM mci_events WHERE closed_at IS NULL")
+    if any(e["name"].lower() == name.lower() and (e["place"] or "").lower() == place.lower() for e in open_now):
+        raise ValueError("This incident is already declared. Open its board to add casualties.")
+    used = {e["code"] or "T" for e in open_now}
+    code = next(x for x in "TABCDEFGHJKLMNPQRSUVWXYZ" if x not in used)      # tags never repeat across open incidents: T-01, A-01, B-01
     eid = "MCI-" + uuid.uuid4().hex[:5].upper()
     t = _now()
     with db.tx() as c:
-        c.execute("INSERT INTO mci_events(id,name,place,lat,lng,started_at,started_by) VALUES(?,?,?,?,?,?,?)",
-                  (eid, (name or "Mass casualty incident")[:80], (place or "")[:120], lat, lng, t, actor))
+        c.execute("INSERT INTO mci_events(id,name,place,lat,lng,started_at,started_by,code) VALUES(?,?,?,?,?,?,?,?)",
+                  (eid, name, place, lat, lng, t, actor, code))
         audit.append("MCI_DECLARED", None, {"mci_id": eid, "name": name, "place": place}, actor, ts=t, con=c)
-    return mci_active()
+    return mci_active(eid)
+
+
+def mci_add_many(eid: str, counts: dict, note: str, actor: str) -> dict:
+    """Report several casualties at once: {"RED": 2, "GREEN": 6}. Each still gets its own tag and record."""
+    todo = [(k, int(counts.get(k) or 0)) for k in ("RED", "YELLOW", "GREEN", "BLACK")]
+    if any(n < 0 for _, n in todo) or not 0 < sum(n for _, n in todo) <= 100:
+        raise ValueError("Report between 1 and 100 casualties at a time")
+    tags = [mci_add(eid, k, note, actor, {"bulk": True})["tag"] for k, n in todo for _ in range(n)]
+    return {"tags": tags, "event": mci_active(eid)}
 
 
 def mci_add(eid: str, triage: str, note: str, actor: str, start: dict | None = None) -> dict:
@@ -326,21 +346,22 @@ def mci_add(eid: str, triage: str, note: str, actor: str, start: dict | None = N
     if triage not in ("RED", "YELLOW", "GREEN", "BLACK"):
         raise ValueError("Triage must be RED, YELLOW, GREEN or BLACK")
     n = db.q1("SELECT COUNT(*) n FROM incidents WHERE mci_id=?", (eid,))["n"] + 1
-    tag = f"T-{n:02d}"
+    tag = f"{ev['code'] or 'T'}-{n:02d}"
     inc = services.create_incident({"complaint": f"MCI casualty {tag}" + (f": {note.strip()[:80]}" if note and note.strip() else ""),
                                     "triage": triage, "place": ev["place"], "lat": ev["lat"], "lng": ev["lng"], "crew": actor,
                                     "status": "on_scene"})
     with db.tx() as c:
         c.execute("UPDATE incidents SET mci_id=?, mci_tag=? WHERE id=?", (eid, tag, inc["id"]))
         audit.append("MCI_TRIAGED", inc["id"], {"mci_id": eid, "tag": tag, "triage": triage, "start": start or {}}, actor, con=c)
-    return {"incident": services.get_incident(inc["id"]), "tag": tag, "event": mci_active()}
+    return {"incident": services.get_incident(inc["id"]), "tag": tag, "event": mci_active(eid)}
 
 
 def mci_retriage(iid: str, triage: str, actor: str) -> dict:
     if triage not in ("RED", "YELLOW", "GREEN", "BLACK"):
         raise ValueError("Triage must be RED, YELLOW, GREEN or BLACK")
     services.update_incident(iid, {"triage": triage}, actor)
-    return mci_active() or {}
+    r = db.q1("SELECT mci_id FROM incidents WHERE id=?", (iid,))
+    return mci_active(r["mci_id"]) or {}
 
 
 def mci_close(eid: str, actor: str) -> dict:

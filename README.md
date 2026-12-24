@@ -5,17 +5,22 @@ Team RCB · Virtusa hackathon · Stage 2 working prototype
 
 An EMT dictates on scene ("gave ecosprin 300 mg chewed at 10:42, RL 500 ml iv…"). FieldScribe transcribes it on the device, extracts every drug, dose, unit, route, time, procedure and vital, runs protocol safety checks, and lets the EMT confirm and sign. The record is appended to a hash-chained, Ed25519-signed audit ledger and exported as a FHIR R4 bundle and an ATMIST handover PDF, all with no network. When signal returns, the outbox syncs to the ED hub.
 
-### What's new in v2.0
+### What's new in v3.0
 
 | | |
 |---|---|
-| **A panel per role, enforced on the server** | Crew land on *My shift* and see only patients they crew. ED doctors land on *Inbound to <their hospital>* and see only patients coming there. The supervisor gets the whole fleet. Another crew's record answers 404, and ledger blocks of patients outside your scope show hashes only. |
-| **Voice ID: dictation that listens only to your crew** | Each EMT enrols once (three phrases, ~20 s). In a crowd, bystanders, relatives and the radio are dropped *before* Whisper hears them, and the screen shows who spoke when. Voice "confirm" for signing only accepts the signer's own voice. |
-| **Medical history is always noted** | Known conditions, regular medicines, medicines taken before arrival, past procedures, pregnancy and pertinent negatives are pulled from every dictation and Copilot message, sealed in the ledger, shown to the ED, exported as FHIR `Condition` / `MedicationStatement`, and checked against every drug given (nitrate after sildenafil, aspirin already taken at home, NSAID in asthma, trauma on warfarin…). Home medicines are never logged as care given. |
-| **Complex Copilot questions** | One message can hold care done, history, a dose question, "which hospital" and "when do I recheck". A planner splits it into jobs, logs only what was *done* (never a question), and answers every part in order, even with no AI model at all. |
-| **Hash-chain drill that proves something** | Five attacks (edit a dose, edit and re-hash, change the signer, delete a block, cut the tail), each caught by a different check, plus "Re-check in this browser" which re-verifies every SHA-256 hash and Ed25519 signature with WebCrypto, without trusting the server. |
-| **Microphone works in the desktop window** | The launcher allows the microphone for FieldScribe's own app window (and clears blocks left by dismissed prompts); Settings → Microphone explains any remaining Windows privacy block and opens the right Windows page. Audio is recorded as raw PCM, so no browser codec issues. |
-| **Lighter models** | Whisper `small` int8 by default (`base` on small laptops), beam 3; local AI `qwen2.5:1.5b` (3B on 16 GB); the voice-ID model is 2.6 MB and runs in numpy. Nothing above ~1 GB is downloaded unless you ask. |
+| **Triage that means something** | Every patient shows a level in words and colour (Critical, Serious, Stable), the reasons, and the NEWS2 score for adults. The crew's tag stands, but if the vitals look worse the page says so. A newly dictated triage now replaces the old one. Cut-offs need a doctor's review: `docs/doctor-review.md`. |
+| **Syncing that works by itself** | Signed records send within seconds and after every dead zone, with no button. Each item is marked sent only when the hub returns a matching SHA-256 receipt. A hospital's change of destination comes back to the ambulance. **Sync & device** says exactly where records go. |
+| **A real hospital hub** | `python hub_server.py` on the hospital's computer: its own encrypted store and a live patient board. Traffic is sealed with AES-256-GCM. |
+| **One complete care timeline** | Drugs, procedures, vitals, history, triage, hospital, corrections and handover, all with full dates. Open pages update within about 2 seconds. |
+| **A readable ledger** | Every block says what was done at that moment, taken from the signed contents. |
+| **Dose tampering you can see** | Pick a signed dose and falsify it three ways. New check: editing only the patient record, and not the ledger, is caught too. |
+| **Safety review without false repeats** | The box clears after signing, and the same drug, dose and time is recognised as already recorded. |
+| **Who gave the medicine?** | Medicines from home, relatives or a clinic are separated from crew care. If it is unclear, signing stops until the EMT answers. |
+| **Microphone** | The app window never needs the permission pop-up, falls back to another microphone, lets you choose one, and warns while recording if no sound arrives. |
+| **Also** | Several mass-casualty incidents at once, bulk casualty reports, a QR any phone reads offline, shortcuts that survive Caps Lock and Hindi or Kannada layouts, "Transported" wording. |
+
+**Measured on sentences written after the rules were finished (24 Dec 2026, synthetic):** home medicines kept out of crew care 12 of 20 (v2: 1 of 20), history-related dangers warned 14 of 16 (v2: 12 of 16), unneeded warnings 0 of 10 (v2: 1 of 10), crew's own doses kept 10 of 10. The "Did your crew give this?" question was added after that test to catch the rest. Not measured: real EMT speech.
 
 ---
 
@@ -117,7 +122,7 @@ How it works: the GE2E speaker encoder (3-layer LSTM, 256-d; weights from Resemb
 
 Say it the way you'd hand over: "known case of diabetes and hypertension on metformin 500 bd and telma 40, took ecosprin 300 at home, no h/o asthma, smoker". FieldScribe records conditions (SNOMED CT), regular medicines (with Indian brands), medicines taken before arrival (with time), past procedures (stent, CABG, dialysis…), pregnancy weeks and G/P, social history and pertinent negatives, and "no significant past history" when that is what was said.
 
-* Home medicines are **history, not care**: "on metformin 500 mg bd" is never logged as a dose given.
+* Home medicines are **history, not care**: "on metformin 500 mg bd" is kept out of the doses given. The rules miss some phrasings, so the EMT still checks the list before signing.
 * It is merged across the call, sealed in the signed record, shown on Capture, the incident, the ED handover, the PDF and in FHIR (`Condition`, `MedicationStatement`). Anything said outside a record can be noted (or corrected, with a reason) on the incident page; each change is a ledger block.
 * The safety review uses it: nitrates after sildenafil/tadalafil (critical), aspirin/clopidogrel already taken before arrival, beta-blockers or NSAIDs in asthma/COPD, trauma or antiplatelets on an anticoagulant, fluid boluses in heart failure or kidney disease, NSAIDs/tramadol in pregnancy, a known diabetic with altered consciousness and no GRBS.
 
@@ -167,15 +172,23 @@ The device database is **encrypted with SQLCipher (AES-256)** when `sqlcipher3-w
 - **Mass casualty mode** (sidebar → Mass casualty, or `G X`): declare an incident, then triage each casualty with **START** (walking? breathing after opening the airway? breathing over 30? radial pulse or capillary refill? follows commands?). Each casualty gets a tag (T-01, T-02 …) and a live board of Red, Yellow, Green and Black counts with one-tap re-triage. Every casualty is a full incident record.
 - **Who viewed this record:** every view, PDF download and FHIR export is logged per person, with role and time (DPDP Act 2023 accountability). Each person's views are logged at most once every 10 minutes, so the live auto-refresh doesn't flood the log.
 
-### ED / state hub on PostgreSQL (optional)
+### Where records sync
 
-Ambulances sync to a hub. By default it's simulated inside the device database. For a real hub:
+| Setting | Where records go |
+|---|---|
+| Nothing set | A demo hub file on the **same laptop**. Records have not left the device, and the app says so. |
+| `python hub_server.py` on another computer | The hospital's computer. It prints two lines (`FIELDSCRIBE_HUB_URL`, `FIELDSCRIBE_HUB_TOKEN`) to paste into `backend\.env` here; then restart. Both must be on the same network or VPN. Needs Python and `pip install -r backend/requirements.txt`. |
+| `FIELDSCRIBE_HUB_URL=postgresql://…` | A PostgreSQL server, set up as below. |
+
+When you switch to a real hub, everything already recorded is sent across. The hub's patient board opens only on the hospital's own computer, at http://127.0.0.1:8100.
+
+### Hospital hub on PostgreSQL (optional)
 
 1. Install PostgreSQL for Windows from https://www.postgresql.org/download/windows/ (EDB installer). Keep port 5432, set a password for the `postgres` user, and skip Stack Builder.
 2. Open **SQL Shell (psql)** from the Start menu, press Enter through the prompts, type your password, then run: `CREATE DATABASE fieldscribe_hub;`
 3. Install the driver: `.\.venv\Scripts\pip install -r backend\requirements-hub.txt`
 4. In `backend\.env` add: `FIELDSCRIBE_HUB_URL=postgresql://postgres:YOUR_PASSWORD@localhost:5432/fieldscribe_hub`
-5. Restart. **Sync & device** shows *PostgreSQL · Connected*, and *Sync now* writes every queued item into `hub_items` (idempotent) and `hub_incidents` (versioned, with conflict detection).
+5. Restart. **Sync & device** shows *PostgreSQL · Connected*, and *Sync now* writes every queued item into `hub_events` (idempotent) and `hub_patients` (versioned, with conflict detection).
 
 If PostgreSQL is unreachable, sync reports it and the items simply stay queued on the device.
 

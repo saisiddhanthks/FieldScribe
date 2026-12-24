@@ -34,7 +34,7 @@ CONDITIONS: dict[str, dict] = {
     "Asthma": {"snomed": "195967001", "aliases": ["asthma", "asthmatic", "bronchial asthma", "dama"]},
     "COPD": {"snomed": "13645005", "aliases": ["copd", "chronic bronchitis", "emphysema"]},
     "Epilepsy": {"snomed": "84757009", "aliases": ["epilepsy", "epileptic", "seizure disorder", "known fits", "seizures before", "mirgi ki bimari"]},
-    "Chronic kidney disease": {"snomed": "709044004", "aliases": ["ckd", "chronic kidney disease", "kidney disease", "renal failure", "on dialysis",
+    "Chronic kidney disease": {"snomed": "709044004", "aliases": ["ckd", "chronic kidney disease", "kidney disease", "renal failure", "on dialysis", "kidney failure", "ckd patient",
                                                                  "dialysis patient", "kidney problem"]},
     "Liver disease": {"snomed": "235856003", "aliases": ["liver disease", "cirrhosis", "chronic liver disease", "cld", "liver problem"]},
     "Hypothyroidism": {"snomed": "40930008", "aliases": ["hypothyroid", "hypothyroidism", "thyroid problem", "thyroid patient", "thyroid"]},
@@ -112,6 +112,65 @@ _HX_CUE = re.compile(r"\b(?:known case of|k/?c/?o|h/?o|history of|past history|p
                      r"old case of|on treatment for|patient of)\b")
 
 
+# ------------------------------------------------------------------ whose dose is it?
+# For each drug mention, the nearest governing words before it decide: the crew gave it, somebody else gave it (or the patient took
+# it) before the crew came, or it is a medicine the patient lives on. Order matters: "neighbour gave" is not the crew giving.
+_PERSON = (r"(?:wife|husband|son|daughter|mother|father|mom|mum|dad|brother|sister|uncle|aunt|family|relatives?|neighbou?rs?|friends?|bystanders?|"
+           r"colleagues?|teacher|coach|school|chemist|pharmacist|caretaker|attender|clinic(?: doctor| nurse| staff)?|(?:local|family|village|company|clinic|private) (?:doctor|nurse|clinic)|"
+           r"phc(?: doctor| nurse| staff)?|nursing home|rmp|asha(?: worker)?)")
+def _any_med() -> str:
+    from . import lexicon as L
+    names = {a for m in HOME_MEDS.values() for a in m["aliases"]} | {a for m in L.DRUGS.values() for a in m["aliases"]} | {c.lower() for c in L.DRUGS}
+    return r"(?:" + "|".join(re.escape(a) for a in sorted((n for n in names if len(n) > 2), key=len, reverse=True)) + r")\b"
+
+
+_ANY_MED = _any_med()          # "on metformin" is history; "on scene" and "on transfer" are not
+_ROLE_CUES = [
+    ("pre", re.compile(r"\b" + _PERSON + r"\b(?:\s+(?!and\b)[a-z]+){0,2}?\s+(?:gave|given|injected|administered|started)\b")),
+    ("pre", re.compile(r"\b(?:he|she|patient|pt|they)\s+(?:has |had |have |already |also |just |has already |had already )*(?:took|taken|swallowed|consumed|ingested|drank|had|used)\b")),
+    ("pre", re.compile(r"(?<!we )(?<!i )\b(?:already took|already taken|had taken|has taken|took|swallowed|consumed|ingested|self[- ]?medicated(?: with)?|self[- ]?administered)\b")),
+    ("home", re.compile(r"\b(?:takes|taking|uses|using|been on|prescribed|regular(?:ly)?(?: medications?| medicines?| tablets?)?|usual (?:tablets?|medicines?|medications?)|"
+                        r"home (?:medications?|medicines?)|long[- ]term|maintained on|(?:medications?|meds)\s*(?:are|is|:)|leta hai|leti hai|tagotare)\b")),
+    ("home", re.compile(r"(?<!started )(?<!put )(?<!start )(?<!kept )\bon\s+(?=(?:tab(?:let)?s?\.?\s+|inj\.?\s+|regular\s+|daily\s+|oral\s+)?" + _ANY_MED + ")")),
+    ("care", re.compile(r"\b(?:gave|given|giving|administered|started|pushed|injected|loaded with|put on|we gave|i gave|repeated|diya|kottiddini|kottidini|kottidivi|chadhaya|lagaya)\b")),
+]
+_AFTER_PRE = re.compile(r"\b(?:before (?:we|the ambulance|ambulance|our|you|crew)\b|before arrival(?! (?:at|to|in))|prior to our|at home|last night|yesterday|this morning|in the morning|"
+                        r"earlier today|(?:an?|one|two|three|\d+) (?:hours?|hrs?|days?) (?:ago|back)|half an hour (?:ago|back)|given by " + _PERSON + r")")
+_AFTER_HOME = re.compile(r"\b(?:od|bd|bid|tds|tid|qid|hs|sos|daily|once a day|twice a day|every (?:day|night|morning)|at night|at bedtime|weekly|regularly|"
+                         r"for (?:his|her|the) (?!pain\b)[a-z]+|for (?:\d+|[a-z]+) (?:days|weeks|months|years)|since (?:\d+|[a-z]+) (?:days|weeks|months|years)|"
+                         r"when(?:ever)? (?:he|she|needed)|tablets? at home|(?:inhaler|nebuli[sz]er|tablets?) at home)\b")
+_CLOCK = re.compile(r"(?:\bat|@|\btime)\s*\d{1,2}:\d{2}\b")
+
+
+def role(t: str, start: int, end: int) -> str | None:
+    """'care' (the crew gave it), 'pre' (taken or given before the crew came), 'home' (regular medicine), None (nothing says)."""
+    cs, ce = _clause(t, start)
+    before, best = t[cs:start], None
+    for kind, rx in _ROLE_CUES:
+        for m in rx.finditer(t, cs, start + 12 if kind == "home" else start):
+            if m.start() < start and (best is None or m.end() > best[0] or (m.end() == best[0] and kind == "pre")):
+                best = (m.end(), kind)
+    # look after the drug only as far as the next piece of care in the same sentence
+    tail = re.split(r"\b(?:gave|administered|started|we |then )\b|;", t[end:ce])[0]
+    if best and best[1] == "care":
+        return "pre" if re.search(r"\bgiven by " + _PERSON, tail) else "care"
+    nxt = re.search(r"\b" + _ANY_MED, tail)
+    own = tail[:nxt.start()] if nxt else tail           # up to the next medicine in the list
+    if best and best[1] == "home" and _CLOCK.search(own):
+        return "care"        # "on clopidogrel, aspirin 300 mg chewed at 10:42": nobody gives a clock time for a regular tablet
+    if best:
+        if best[1] == "home" and _AFTER_PRE.search(tail) and not _AFTER_HOME.search(tail) and re.search(r"\b(?:using|taking)\b", before) is None:
+            return "home"
+        return best[1]
+    if re.search(r"\b(?:given|administered|diya|kottiddini|kottidini|kottidivi|pushed)\b", tail) and not re.search(r"\bgiven by " + _PERSON, tail):
+        return "care"
+    if _AFTER_PRE.search(tail):
+        return "pre"
+    if _AFTER_HOME.search(tail) and not _CLOCK.search(own):
+        return "home"
+    return None
+
+
 def _rx(alias: str) -> re.Pattern:
     return re.compile(r"(?<![a-z])" + re.escape(alias).replace(r"\ ", r"\s+") + r"(?![a-z])")
 
@@ -131,7 +190,7 @@ def _clause(t: str, pos: int) -> tuple[int, int]:
 
 
 _NEG_CUE = re.compile(r"\b(?:no|not|denies|denied|nil|never|without|negative for|non)\b")
-_FILLER = re.compile(r"\b(?:known|k/?c/?o|h/?o|history of|past history of|significant|a|an|case of|any|other|is|was|patient|pt|he|she)\b|[,/&]|\band\b|\bor\b")
+_FILLER = re.compile(r"\b(?:known|k/?c/?o|h/?o|history of|past history of|significant|a|an|case of|any|other|is|was|patient|pt|he|she|heart|kidney|liver|lung|thyroid|sugar|bp|problems?|disease|past)\b|[,/&]|\band\b|\bor\b")
 _ALL_COND_ALIASES = sorted({a for m in CONDITIONS.values() for a in m["aliases"]}, key=len, reverse=True)
 _ALIAS_RX = re.compile("|".join(r"(?<![a-z])" + re.escape(a) + r"(?![a-z])" for a in _ALL_COND_ALIASES))
 
@@ -180,8 +239,12 @@ def extract(t: str) -> dict:
             home = listed or bare_on or bool(_HOME_CUES.search(before)) or bool(re.match(r"\s*" + _DOSE + r"\s*" + _FREQ, after)) or \
                 bool(re.search(r"\b(?:for (?:his|her|the) (?:sugar|bp|heart|fits|thyroid)|for years|since \d+ years|daily)\b", after))
             given = bool(_GIVEN_CUES.search(before[-25:]))
-            if given and not re.search(r"\b(?:took|had taken|taken by|by (?:family|relatives|himself|herself))\b", before):
+            who = role(t, m.start(), m.end())
+            if who == "care" or (who is None and given and not re.search(r"\b(?:took|had taken|taken by|by (?:family|relatives|himself|herself))\b", before)):
                 continue           # care the crew gave: the treatment extractor owns it
+            if who is None and listed and _CLOCK.search(cl[m.end() - cs:]):
+                continue           # "on metformin, aspirin 300 mg chewed at 10:42": a clock time means it was given now
+            home = home or who in ("home", "pre")
             if not home and not _PRE_ARRIVAL.search(cl):
                 continue
             if _negated(t, m.start()) and not re.search(r"\b(?:stopped|not taking|missed)\b", before):
@@ -194,8 +257,8 @@ def extract(t: str) -> dict:
             if re.search(r"\b(?:stopped|not taking|missed|ran out)\b", cl):
                 rec["note"] = "stopped or missed doses"
             took_now = re.search(r"\b(?:took|had taken|has taken|consumed|given by (?:family|relatives)|self[- ]medicated)\b", before) \
-                and (_PRE_ARRIVAL.search(cl) or re.search(r"\b(?:today|this morning|tonight|an hour ago|minutes ago|before)\b", cl))
-            if took_now:
+                and (who == "pre" or _PRE_ARRIVAL.search(cl) or re.search(r"\b(?:today|this morning|tonight|an hour ago|minutes ago|before)\b", cl))
+            if took_now or (who == "pre" and not re.search(_FREQ, after[:30])):
                 tm = re.search(r"\b(\d{1,2}:\d{2})\b", cl)
                 pre.setdefault(name, {**rec, "time": tm.group(1) if tm else None})
             else:
@@ -203,6 +266,27 @@ def extract(t: str) -> dict:
             end = m.end() + (dm.end() if dm else 0)
             med_spans.append((m.start(), end))
             taken.append((m.start(), end))
+    # any other drug in the lexicon (paracetamol, diazepam, morphine...) that the patient took or lives on
+    from . import lexicon as L
+    from .ner import _find_drugs
+    for d in _find_drugs(t):
+        a, b = d["start"], d["end"]
+        if not free(a, b) or d["canon"] in ("Oxygen",):
+            continue
+        who = role(t, a, b)
+        if who not in ("home", "pre") or _negated(t, a):
+            continue
+        cs, ce = _clause(t, a)
+        after = t[b:min(ce, b + 45)]
+        dm = re.match(r"\s*(\d+(?:\.\d+)?)\s*(mg|mcg|units|iu|g|ml)?\b(?!\s*(?:year|yr|min|hour|day|week|percent|%|:))", after)
+        fm = re.search(_FREQ, after[:30])
+        tm = re.search(r"\bat\s+(\d{1,2}:\d{2})\b", after)
+        rec = {"name": d["canon"], "class": (L.DRUGS.get(d["canon"]) or {}).get("class"), "said": d["alias"],
+               "dose": " ".join(x for x in dm.groups() if x) if dm else None, "frequency": fm.group(1) if fm else None, "evidence": t[cs:ce].strip()[:90]}
+        (pre.setdefault(d["canon"], {**rec, "time": tm.group(1) if tm else None}) if who == "pre" else meds.setdefault(d["canon"], rec))
+        end = b + (dm.end() if dm else 0)
+        med_spans.append((a, end))
+        taken.append((a, end))
     for name, alias, rx in _COND_RX:
         for m in rx.finditer(t):
             if not free(m.start(), m.end()):
@@ -212,7 +296,7 @@ def extract(t: str) -> dict:
             if alias in _NEEDS_CUE and not (_HX_CUE.search(cl) or any(cs <= x < ce for x, _ in med_spans)):
                 continue
             # "asthma attack now", "seizure now": the presenting problem is not a past history line on its own
-            if alias in ("asthma", "angina") and not (_HX_CUE.search(cl) or re.search(r"\b(?:asthmatic|known)\b", cl)):
+            if alias in ("asthma", "angina") and not (_HX_CUE.search(cl) or re.search(r"\b(?:asthmatic|known|asthma patient|since (?:childhood|birth|\d+ years|many years))\b", cl)):
                 if re.search(r"\b(?:attack|now|since|today|acute)\b", cl):
                     continue
             item = {"name": name, "snomed": CONDITIONS[name]["snomed"], "evidence": t[max(cs, m.start() - 20):min(ce, m.end() + 25)].strip()}
@@ -314,6 +398,16 @@ def summary(h: dict | None) -> str:
     return " · ".join(parts)
 
 
+_ELSEWHERE = re.compile(r"\b(?:" + _PERSON + r"|passer[- ]?by|gp|somebody|someone|stranger|police|nearby|hospice|palliative|medication list|prescription|gets|finished|course of|already|"
+                        r"normally|usually|sometimes|yesterday|last (?:night|week|month)|this morning|earlier|(?:hours?|days?|weeks?) (?:ago|back))\b")
+
+
+def unclear_giver(t: str, start: int, end: int) -> bool:
+    """The rules could not tell who gave this drug, and the sentence hints that it was not the crew: ask, never assume."""
+    cs, ce = _clause(t, start)
+    return role(t, start, end) is None and bool(_ELSEWHERE.search(t[cs:ce])) and not re.search(r"\bby (?:us|me|our crew)\b", t[cs:ce])
+
+
 # --------------------------------------------------------------------------- safety: history x care
 
 _ANTICOAG = {"Warfarin", "Apixaban"}
@@ -344,10 +438,11 @@ def safety(h: dict, entities: list, ctx: dict, vitals: list[dict]) -> list[dict]
         for e in given(drug):
             if pde5:
                 flag("critical", "NITRATE_PDE5", f"{drug} with recent sildenafil/tadalafil: risk of severe hypotension. Confirm the last dose time.", e)
-    for drug in ("Aspirin", "Clopidogrel"):
+    for drug in pre:
         if drug in pre:
             for e in given(drug):
                 p = pre[drug]
+                # the same medicine on top of an earlier dose nobody on the crew gave
                 flag("warning", "PRE_ARRIVAL_DUPLICATE", f"{drug} already taken before arrival" + (f" ({p['dose']}" + (f" at {p['time']})" if p.get("time") else ")") if p.get("dose") else "")
                      + ". Check the total dose.", e)
     beta = {"Metoprolol", "Atenolol", "Propranolol"}
@@ -373,6 +468,9 @@ def safety(h: dict, entities: list, ctx: dict, vitals: list[dict]) -> list[dict]
                 if vol is None or vol >= 500:
                     flag("warning", "FLUID_HF", f"{drug} bolus in a patient with {'heart failure' if 'Heart failure' in conds else 'kidney disease'}: "
                          "give in small aliquots and listen for crackles.", e)
+    if "Chronic kidney disease" in conds:
+        for e in given("Diclofenac"):
+            flag("warning", "NSAID_KIDNEY", "Diclofenac in kidney disease can worsen kidney function: avoid unless medical direction agrees.", e)
     if "Pregnancy" in conds:
         for drug in ("Diclofenac", "Tramadol"):
             for e in given(drug):

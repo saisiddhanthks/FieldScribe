@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom'
 import { AnimatePresence, motion } from 'framer-motion'
 import { Siren, RotateCcw, Tag, CircleStop, Footprints, Wind, HeartPulse, Brain, Activity } from 'lucide-react'
 import clsx from 'clsx'
-import { api, TRIAGE_COLOR } from '../lib/api'
+import { api, fmtDT, STATUS_LABEL, TRIAGE_COLOR } from '../lib/api'
 import { Panel, Spinner, useFetch, useToast } from '../components/ui'
 import { useAuth } from '../components/Auth'
 import { beep } from '../lib/speech'
@@ -24,18 +24,35 @@ const START: Record<string, Step> = {
 
 export default function Mci() {
   const { data, reload, loading } = useFetch(() => api.mci(), [], 5000)
-  const ev = data?.active
+  const events: any[] = data?.events || []
+  const [id, setId] = useState('')
+  const [adding, setAdding] = useState(false)
+  const ev = events.find(e => e.id === id) || events[0]
   if (loading && !data) return <div className="flex justify-center py-24"><Spinner size={24} /></div>
-  return ev ? <Active ev={ev} reload={reload} /> : <Declare onDone={reload} />
+  if (!ev) return <Declare onDone={reload} />
+  return (
+    <div className="max-w-[1600px] mx-auto space-y-4">
+      <div className="flex flex-wrap gap-2" role="tablist" aria-label="Open mass casualty incidents">
+        {events.map(e => (
+          <button key={e.id} role="tab" aria-selected={!adding && e.id === ev.id} onClick={() => { setId(e.id); setAdding(false) }}
+            className={clsx('h-10 px-3.5 rounded-md border text-[14px]', !adding && e.id === ev.id ? 'bg-raise border-alarm/60 text-ink' : 'border-line2 text-dim hover:text-ink')}>
+            {e.name} <span className="num ml-1.5">{e.total}</span>
+          </button>
+        ))}
+        <button className={clsx('btn-sec h-10', adding && 'border-alarm/60')} onClick={() => setAdding(a => !a)}><Siren size={15} />Report another incident</button>
+      </div>
+      {adding ? <Declare onDone={(n: any) => { reload(); if (n?.id) setId(n.id); setAdding(false) }} /> : <Active key={ev.id} ev={ev} reload={reload} />}
+    </div>
+  )
 }
 
-function Declare({ onDone }: { onDone: () => void }) {
+function Declare({ onDone }: { onDone: (ev?: any) => void }) {
   const toast = useToast()
   const { can } = useAuth()
   const [f, setF] = useState({ name: '', place: '' })
   const go = async (e: React.FormEvent) => {
     e.preventDefault()
-    try { await api.mciStart({ ...f, lat: 12.9172, lng: 77.6229 }); beep(); toast('ok', 'Mass casualty incident declared'); onDone() } catch (e: any) { toast('err', e.message) }
+    try { const n = await api.mciStart({ ...f, lat: 12.9172, lng: 77.6229 }); beep(); toast('ok', 'Mass casualty incident declared'); onDone(n) } catch (e: any) { toast('err', e.message) }
   }
   return (
     <div className="max-w-[980px] space-y-4">
@@ -109,7 +126,7 @@ function Active({ ev, reload }: { ev: any; reload: () => void }) {
         <div>
           <div className="flex items-center gap-2 text-alarm text-[13px] font-semibold"><span className="w-2 h-2 rounded-full bg-alarm blink" />MASS CASUALTY ACTIVE · {ev.id}</div>
           <h1 className="font-num text-[34px] font-semibold leading-tight">{ev.name}</h1>
-          <p className="text-dim">{ev.place} · declared by {ev.started_by}</p>
+          <p className="text-dim">{ev.place} · declared {fmtDT(ev.started_at)} by {ev.started_by}</p>
         </div>
         <div className="flex items-center gap-3">
           <div className="text-right"><div className="text-[12px] text-dim">Elapsed</div><div className="num text-[32px] font-semibold leading-none tabular-nums">{elapsed}</div></div>
@@ -167,6 +184,7 @@ function Active({ ev, reload }: { ev: any; reload: () => void }) {
                 {T.map(c => <button key={c} onClick={() => tag(c)} className="h-10 rounded-md text-[13px] font-semibold text-black hover:opacity-90" style={{ background: TRIAGE_COLOR[c] }}>{c}</button>)}
               </div>
             </div>
+            <Bulk ev={ev} onDone={reload} />
             {last && <p className="mt-3 text-[13.5px]">Last tagged: <Link className="text-spo2" to={`/incidents/${last.id}`}>{last.tag}</Link> as {T_LABEL[last.colour]}. Write the tag number on the casualty’s wrist.</p>}
           </Panel>
         )}
@@ -174,19 +192,20 @@ function Active({ ev, reload }: { ev: any; reload: () => void }) {
           {!ev.patients.length ? <p className="px-4 pb-4 text-[14px] text-faint">No casualties tagged yet.</p> : (
             <div className="overflow-x-auto">
               <table className="w-full text-[14px]">
-                <thead><tr className="text-left text-[12.5px] text-faint border-b border-line"><th className="font-normal px-4 h-9">Tag</th><th className="font-normal">Triage</th><th className="font-normal">Note</th><th className="font-normal">Status</th><th className="font-normal px-4">Re-triage</th></tr></thead>
+                <thead><tr className="text-left text-[12.5px] text-faint border-b border-line"><th className="font-normal px-4 h-9">Tag</th><th className="font-normal">Triage</th><th className="font-normal">Note</th><th className="font-normal">Tagged</th><th className="font-normal">Status</th><th className="font-normal px-4">Re-triage</th></tr></thead>
                 <tbody>
                   {[...ev.patients].sort((a: any, b: any) => T.indexOf(a.triage) - T.indexOf(b.triage) || a.mci_tag.localeCompare(b.mci_tag)).map((p: any) => (
                     <tr key={p.id} className="border-b border-line/70 h-11">
                       <td className="px-4"><Link to={`/incidents/${p.id}`} className="num text-[18px] font-semibold hover:text-spo2">{p.mci_tag}</Link></td>
                       <td><span className="chip text-black font-semibold" style={{ background: TRIAGE_COLOR[p.triage] }}>{p.triage}</span></td>
-                      <td className="text-dim max-w-[260px] truncate">{(p.complaint || '').replace(/^MCI casualty T-\d+:?\s*/, '') || '—'}</td>
-                      <td className="text-dim">{p.status.replace('_', ' ')}{p.destination ? ` → ${p.destination}` : ''}</td>
+                      <td className="text-dim max-w-[260px] truncate">{(p.complaint || '').replace(/^MCI casualty [A-Z]-\d+:?\s*/, '') || '—'}</td>
+                      <td className="text-dim whitespace-nowrap">{fmtDT(p.created_at)}</td>
+                      <td className="text-dim">{STATUS_LABEL[p.status] || p.status}{p.destination ? ` → ${p.destination}` : ''}</td>
                       <td className="px-4">
                         <div className="flex gap-1">
                           {T.map(c => (
                             <button key={c} disabled={!can('capture') || p.triage === c} aria-label={`Re-triage ${p.mci_tag} as ${c}`}
-                              onClick={async () => { await api.mciRetriage(p.id, c); reload() }}
+                              onClick={async () => { await api.mciRetriage(p.id, c).catch((e: any) => toast('err', e.message)); reload() }}
                               className={clsx('w-6 h-6 rounded-sm border', p.triage === c ? 'opacity-100 ring-2 ring-white/60' : 'opacity-40 hover:opacity-100')}
                               style={{ background: TRIAGE_COLOR[c], borderColor: TRIAGE_COLOR[c] }} />
                           ))}
@@ -200,6 +219,37 @@ function Active({ ev, reload }: { ev: any; reload: () => void }) {
           )}
         </Panel>
       </div>
+    </div>
+  )
+}
+
+/** First report from the scene is usually a count: "2 red, 5 green". Tag them all in one go. */
+function Bulk({ ev, onDone }: { ev: any; onDone: () => void }) {
+  const toast = useToast()
+  const [n, setN] = useState<Record<string, number>>({ RED: 0, YELLOW: 0, GREEN: 0, BLACK: 0 })
+  const [busy, setBusy] = useState(false)
+  const total = Object.values(n).reduce((a, b) => a + b, 0)
+  const go = async () => {
+    setBusy(true)
+    try {
+      const r: any = await api.mciAddMany(ev.id, n)
+      beep(); toast('ok', `${r.tags.length} casualties tagged: ${r.tags[0]} to ${r.tags[r.tags.length - 1]}`)
+      setN({ RED: 0, YELLOW: 0, GREEN: 0, BLACK: 0 }); onDone()
+    } catch (e: any) { toast('err', e.message) } finally { setBusy(false) }
+  }
+  return (
+    <div className="mt-5 pt-4 border-t border-line">
+      <div className="text-[13px] text-dim mb-2">Report several at once</div>
+      <div className="grid grid-cols-4 gap-1.5">
+        {T.map(c => (
+          <label key={c} className="text-[12px]" style={{ color: TRIAGE_COLOR[c] }}>{c[0] + c.slice(1).toLowerCase()}
+            <input type="number" min={0} max={100} className="input num mt-0.5 text-[18px]" value={n[c]} onFocus={e => e.target.select()}
+              onChange={e => setN({ ...n, [c]: Math.max(0, Math.min(100, Math.floor(Number(e.target.value) || 0))) })} />
+          </label>
+        ))}
+      </div>
+      <button className="btn-pri w-full mt-2" disabled={!total || total > 100 || busy} onClick={go}><Tag size={15} />{total ? `Tag ${total} casualt${total === 1 ? 'y' : 'ies'}` : 'Enter how many'}</button>
+      {total > 100 && <p className="text-[13px] text-warn mt-1">At most 100 at a time.</p>}
     </div>
   )
 }

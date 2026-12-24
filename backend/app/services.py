@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import json
+import os
 import random
+import threading
+import time
 import uuid
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
@@ -33,11 +36,29 @@ def _row_incident(r: dict) -> dict:
     return r
 
 
+def _dated(rows: list[dict]) -> list[dict]:
+    """Add `at`, the full date and time, to entries and vitals, and put them in true time order."""
+    from . import timeline
+    for x in rows:
+        x["at"] = timeline.resolve_at(x.get("time"), x.get("created_at"))
+    return sorted(rows, key=lambda x: (x["at"] or "", x.get("created_at") or ""))
+
+
 def list_incidents(status: str | None = None) -> list[dict]:
     from . import auth
     rows = db.q("SELECT * FROM incidents " + ("WHERE status=? " if status else "") + "ORDER BY created_at DESC", (status,) if status else ())
     rows = [r for r in rows if auth.sees(r)]          # per-user scope (crew: own, ED: own hospital, supervisor: all)
+    u = auth.CURRENT.get()
+    if u and u["role"] == "emt":        # another crew's casualties belong on the shared board, not in "My incidents"
+        rows = [r for r in rows if not r.get("mci_id") or r["crew"] == u["name"] or u["id"] in db.jload(r.get("team"), [])]
+    from . import triage
     out = []
+    vit, ent = defaultdict(list), defaultdict(list)
+    for v in db.q("SELECT incident_id,name,value,time,created_at FROM vitals ORDER BY id"):
+        v["value"] = db.jload(v["value"], v["value"])
+        vit[v["incident_id"]].append(v)
+    for e in db.q("SELECT incident_id,name,status FROM entries WHERE status NOT IN ('superseded','voided')"):
+        ent[e["incident_id"]].append(e)
     counts = {r["incident_id"]: r for r in db.q(
         "SELECT incident_id, SUM(kind='medication' AND status!='withheld') meds, SUM(kind='procedure') procs, "
         "SUM(json_array_length(flags) > 0) flagged FROM entries WHERE status NOT IN ('superseded','voided') GROUP BY incident_id")}
@@ -45,6 +66,7 @@ def list_incidents(status: str | None = None) -> list[dict]:
         inc = _row_incident(r)
         c = counts.get(inc["id"], {})
         inc["counts"] = {"meds": c.get("meds") or 0, "procs": c.get("procs") or 0, "flagged": c.get("flagged") or 0}
+        inc["severity"] = triage.assess({**inc, "vitals": _dated(vit[inc["id"]]), "entries": ent[inc["id"]]})
         out.append(inc)
     return out
 
@@ -56,19 +78,24 @@ def get_incident(iid: str) -> dict | None:
     inc = _row_incident(r)
     inc["entries"] = entries(iid)
     inc["history"] = [e for e in entries(iid, history=True) if e["status"] in ("superseded", "voided")]
-    inc["vitals"] = db.q("SELECT name,value,unit,time,created_at FROM vitals WHERE incident_id=? ORDER BY COALESCE(time, created_at), id", (iid,))
+    inc["vitals"] = db.q("SELECT record_id,name,value,unit,time,created_at FROM vitals WHERE incident_id=? ORDER BY COALESCE(time, created_at), id", (iid,))
     for v in inc["vitals"]:
         try:
             v["value"] = json.loads(v["value"])
         except Exception:
             pass
+    inc["vitals"] = _dated(inc["vitals"])
     recs = db.q("SELECT id,source,asr_text,final_text,capture_ms,signer,created_at,ledger_seq,extraction FROM records WHERE incident_id=? ORDER BY created_at", (iid,))
     for rc in recs:
         ex = db.jload(rc.pop("extraction"), {})
         rc["alerts"] = ex.get("alerts", [])
     inc["records"] = recs
     inc["alerts"] = [a for rc in recs for a in rc["alerts"]]
-    inc["ledger"] = db.q("SELECT seq,ts,event_type,hash,prev_hash,signer FROM ledger WHERE incident_id=? ORDER BY seq", (iid,))
+    inc["ledger"] = db.q("SELECT seq,ts,event_type,hash,prev_hash,signer,payload FROM ledger WHERE incident_id=? ORDER BY seq", (iid,))
+    from . import timeline, triage
+    for b in inc["ledger"]:
+        b["done"] = timeline.describe(b["event_type"], db.jload(b.pop("payload"), {}))
+    inc["severity"] = triage.assess(inc)
     return inc
 
 
@@ -81,7 +108,7 @@ def entries(iid: str, history: bool = False) -> list[dict]:
         e["original"] = db.jload(e["original"], None)
         e["flags"] = db.jload(e["flags"], [])
         out.append(e)
-    return out
+    return _dated(out)
 
 
 def patient_for(iid: str | None) -> dict:
@@ -147,7 +174,8 @@ def add_history(iid: str, statement: str, by: str, remove: list[str] | None = No
 def history_for(iid: str | None) -> list[dict]:
     if not iid:
         return []
-    return [{"drug": e["payload"].get("drug"), "negated": e["status"] == "withheld", "time": e["payload"].get("time")}
+    return [{"drug": e["payload"].get("drug"), "negated": e["status"] == "withheld", "time": e["payload"].get("time"),
+             "dose": e["payload"].get("dose"), "unit": e["payload"].get("unit"), "at": e.get("at")}
             for e in entries(iid) if e["kind"] == "medication"]
 
 
@@ -182,12 +210,17 @@ def update_incident(iid: str, data: dict, actor: str = "system", ts: datetime | 
             sets.append(f"{k}=?")
             args.append(data[k])
     wf = db.jload(inc["workflow"], {})
+    if data.get("status") == "transporting" and not wf.get("left_scene"):      # leaving the scene is timed even if nobody says it
+        data = {**data, "workflow": {**(data.get("workflow") or {}), "left_scene": (ts or now()).astimezone().strftime("%H:%M")}}
     if data.get("workflow"):
         wf.update({k: v for k, v in data["workflow"].items() if v})
         sets.append("workflow=?")
         args.append(json.dumps(wf))
     if not sets:
         return get_incident(iid)
+    if data.get("triage"):
+        sets.append("triage_source=?")
+        args.append("crew")
     t = (ts or now()).isoformat(timespec="seconds")
     sets += ["updated_at=?", "version=version+1"]
     args += [t]
@@ -233,6 +266,7 @@ def sign_record(iid: str, body: dict, ts: datetime | None = None) -> dict:
         "entries": [{"id": k["id"], "kind": k["kind"], "name": k["name"], "status": k["status"], "edited": bool(k["edited"]),
                      "fields": k["payload"]} for k in kept],
         "vitals": [{"name": v["name"], "value": v["value"], "time": v.get("time") or t.astimezone().strftime("%H:%M")} for v in vitals],
+        **({"triage": body["patient"]["triage"]} if (body.get("patient") or {}).get("triage") else {}),
         "acknowledged_alerts": sorted({a["code"] for a in body.get("alerts", []) if a.get("level") in ("critical", "warning")}),
     }
     if (body.get("patient") or {}).get("history"):
@@ -258,7 +292,8 @@ def sign_record(iid: str, body: dict, ts: datetime | None = None) -> dict:
         wf = db.jload(inc["workflow"], {})
         wf.update({k: v for k, v in (body.get("workflow") or {}).items() if v})
         complaint = inc["complaint"] or (pat.get("chief_complaints") or [None])[0]
-        triage = inc["triage"] or pat.get("triage")
+        # the newest dictated triage wins: a patient who gets worse (or better) must be able to change colour
+        triage = (body.get("patient") or {}).get("triage") or inc["triage"] or pat.get("triage")
         c.execute("UPDATE incidents SET patient=?, workflow=?, complaint=?, triage=?, updated_at=?, version=version+1 WHERE id=?",
                   (json.dumps(pat), json.dumps(wf), complaint, triage, tiso, iid))
         _enqueue(c, "record", rid, iid, ledger_payload, t)
@@ -284,76 +319,179 @@ def handover(iid: str, received_by: str, ts: datetime | None = None) -> dict:
 
 def _enqueue(c, kind, ref, iid, payload, t):
     body = json.dumps(payload, default=str)
-    c.execute("INSERT INTO outbox(kind,ref_id,incident_id,payload,status,created_at,bytes) VALUES(?,?,?,?,?,?,?)",
-              (kind, ref, iid, body, "queued", t.isoformat(timespec="seconds"), len(body.encode())))
+    c.execute("INSERT INTO outbox(uid,kind,ref_id,incident_id,payload,status,created_at,bytes) VALUES(?,?,?,?,?,?,?,?)",
+              (uuid.uuid4().hex, kind, ref, iid, body, "queued", t.isoformat(timespec="seconds"), len(body.encode())))
 
 
 def is_online() -> bool:
     return db.setting("online", "1") == "1"
 
 
+_SYNC = threading.Lock()
+_AUTO: threading.Thread | None = None
+
+
 def sync_state() -> dict:
+    """One honest line about syncing: `state` is offline | unreachable | waiting | synced."""
+    from . import hub
     items = db.q("SELECT id,kind,ref_id,incident_id,status,attempts,created_at,synced_at,bytes,note FROM outbox ORDER BY id DESC LIMIT 60")
-    counts = Counter(r["status"] for r in db.q("SELECT status FROM outbox"))
-    return {"online": is_online(), "queued": counts.get("queued", 0), "synced": counts.get("synced", 0),
-            "conflicts": counts.get("conflict", 0), "items": items,
+    counts = {r["status"]: r["n"] for r in db.q("SELECT status, COUNT(*) n FROM outbox GROUP BY status")}
+    queued, err = counts.get("queued", 0), db.setting("sync_error") or None
+    online = is_online()
+    state = "offline" if not online else "unreachable" if err else "waiting" if queued else "synced"
+    return {"online": online, "state": state, "error": err if online else None, "where": hub.where(), "automatic": _AUTO is not None,
+            "queued": queued, "synced": counts.get("synced", 0) + counts.get("conflict", 0),
+            "conflicts": int(db.setting("sync_conflicts", "0") or 0), "items": items,
             "queued_bytes": (db.q1("SELECT COALESCE(SUM(bytes),0) b FROM outbox WHERE status='queued'") or {}).get("b", 0),
             "last_sync": db.setting("last_sync")}
 
 
+def incident_sync(iid: str) -> dict:
+    r = db.q1("SELECT SUM(status='queued') q, SUM(status!='queued') s, MAX(synced_at) t FROM outbox WHERE incident_id=?", (iid,)) or {}
+    return {"queued": r.get("q") or 0, "synced": r.get("s") or 0, "last_synced_at": r.get("t")}
+
+
+def snapshot(iid: str) -> dict | None:
+    """The full record the hospital receives. Signature images stay on the device; their hash travels."""
+    from . import completeness, timeline
+    inc = get_incident(iid)
+    if not inc:
+        return None
+    legal = {k: ({a: b for a, b in v.items() if a != "signature"} if isinstance(v, dict) else v) for k, v in (inc.get("legal") or {}).items()}
+    return {k: inc.get(k) for k in ("id", "dispatch_id", "vehicle", "crew", "status", "complaint", "triage", "severity", "patient", "workflow", "place", "lat", "lng",
+                                    "destination", "eta_min", "created_at", "updated_at", "version", "handover_by", "handover_at", "mci_tag", "vitals")} | {
+        "legal": legal, "entries": [{k: e.get(k) for k in ("id", "kind", "name", "payload", "status", "at", "signer")} for e in inc["entries"]],
+        "timeline": [{k: x.get(k) for k in ("at", "kind", "text", "by", "block")} for x in timeline.build(inc)],
+        "alerts": inc["alerts"], "readiness": completeness.check(inc)["score"],
+        "ledger": [{"seq": b["seq"], "hash": b["hash"]} for b in inc["ledger"]], "device_key": audit.key_id()}
+
+
 def run_sync() -> dict:
-    """Push queued items to the hub (PostgreSQL or simulated). Clinical items are append-only and
-    idempotent; if the hub holds a newer incident header (edited by the ED) the header follows the
-    hub and the conflict is recorded for audit."""
+    """Send what is waiting, check the hub's receipts, then collect hospital edits. Safe to run at any time: items are keyed
+    by a unique id, so an interrupted sync simply continues. Runs by itself every few seconds (start_autosync)."""
     from . import hub
     if not is_online():
-        return {**sync_state(), "ok": False, "error": "Device is offline - records stay queued and signed locally"}
-    pending = db.q("SELECT * FROM outbox WHERE status='queued' ORDER BY id")
-    t = now().isoformat(timespec="seconds")
-    try:
-        h = hub.open_hub()
-    except hub.HubError as e:
-        return {**sync_state(), "ok": False, "error": f"ED hub unreachable ({e}). Items stay queued."}
-    device = audit.key_id()
-    results = []
-    synced = conflicts = 0
-    try:
-        for item in pending:
-            inc = db.q1("SELECT version FROM incidents WHERE id=?", (item["incident_id"],))
-            local_v = inc["version"] if inc else 0
-            hv = h.version(item["incident_id"])
-            note, status = None, "synced"
-            if hv is not None and hv > local_v:
-                note = f"hub v{hv} > local v{local_v}: entries merged (append-only), header kept from hub"
-                status = "conflict"
-                conflicts += 1
-            else:
-                synced += 1
-            h.receive(device, item, local_v)
-            results.append((status, t, note, item["id"]))
-        h.commit()
-    except Exception as e:
-        h.close()
-        return {**sync_state(), "ok": False, "error": f"Sync interrupted ({str(e)[:160]}). Items stay queued."}
-    h.close()
+        return {**sync_state(), "ok": False, "error": "Offline. Records are signed and waiting on this device; they send by themselves when signal returns."}
+    with _SYNC:
+        synced = conflicts = 0
+        h = None
+        try:
+            h = hub.open_hub()
+            device = audit.key_id()
+            _same_hub(hub.where()["address"])
+            changed_here: dict[str, set] = {}
+            while True:
+                batch = db.q("SELECT * FROM outbox WHERE status='queued' ORDER BY id LIMIT 200")
+                if not batch:
+                    break
+                events = []
+                for it in batch:
+                    p = db.jload(it["payload"], {}) or {}
+                    if it["kind"] == "incident" and p.get("op") == "update":
+                        changed_here.setdefault(it["incident_id"], set()).update(p)
+                    events.append({"uid": it["uid"] or f"{device}:{it['id']}", "kind": it["kind"], "incident_id": it["incident_id"],
+                                   "payload": p, "created_at": it["created_at"]})
+                patients = [{"incident_id": i, "version": s["version"], "snapshot": s}
+                            for i in dict.fromkeys(it["incident_id"] for it in batch if it["incident_id"]) if (s := snapshot(i))]
+                got = h.push(device, events, patients)
+                t = now().isoformat(timespec="seconds")
+                good = [it["id"] for it, e in zip(batch, events) if got.get(e["uid"]) == hub.receipt(e["payload"])]
+                with db.tx() as c:
+                    for oid in good:
+                        c.execute("UPDATE outbox SET status='synced', synced_at=?, attempts=attempts+1, note=NULL WHERE id=?", (t, oid))
+                synced += len(good)
+                if len(good) < len(batch):
+                    raise hub.HubError("the hub's receipt did not match what was sent; those items will be sent again")
+            conflicts = _apply_hub_edits(h, changed_here)
+        except Exception as e:
+            msg = f"Hospital hub unreachable: {str(e)[:200]}. Items stay queued and will be sent again."
+            db.set_setting("sync_error", msg)
+            return {**sync_state(), "ok": False, "error": msg, "synced_now": synced, "conflicts_now": conflicts}
+        finally:
+            if h is not None:
+                h.close()
+        t = now().isoformat(timespec="seconds")
+        with db.tx() as c:
+            for k, v in (("last_sync", t), ("sync_error", "")):
+                c.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, v))
+        return {**sync_state(), "ok": True, "synced_now": synced, "conflicts_now": conflicts, "hub": hub.engine()}
+
+
+def _same_hub(address: str) -> None:
+    """Pointed at a different hub (demo file -> the hospital's computer)? It has none of our records yet, so send them all,
+    and read its edits from the start."""
+    if db.setting("hub_address") == address:
+        return
     with db.tx() as c:
-        for status, tt, note, oid in results:
-            c.execute("UPDATE outbox SET status=?, synced_at=?, attempts=attempts+1, note=? WHERE id=?", (status, tt, note, oid))
-        c.execute("INSERT INTO settings(key,value) VALUES('last_sync',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (t,))
-    return {**sync_state(), "ok": True, "synced_now": synced, "conflicts_now": conflicts, "hub": hub.engine()}
+        c.execute("UPDATE outbox SET status='queued', synced_at=NULL")      # includes records an older version sent to its built-in hub
+        for k, v in (("hub_address", address), ("hub_edit_cursor", "0")):
+            c.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, v))
+
+
+def _apply_hub_edits(h, changed_here: dict[str, set]) -> int:
+    """The hospital decides where a patient goes. Its change is applied here as a signed block; if the crew changed the same
+    thing while out of signal, the hospital's value is kept and the clash is recorded."""
+    since = int(db.setting("hub_edit_cursor", "0") or 0)
+    conflicts = 0
+    for e in h.edits(since):
+        inc = db.q1("SELECT * FROM incidents WHERE id=?", (e["incident_id"],))
+        with db.tx() as c:
+            if inc and e["field"] == "destination" and e["value"] and inc["status"] not in ("handed_over", "closed") and inc["destination"] != e["value"]:
+                clash = "destination" in changed_here.get(inc["id"], set())
+                conflicts += clash
+                t = now().isoformat(timespec="seconds")
+                c.execute("UPDATE incidents SET destination=?, eta_min=NULL, updated_at=?, version=version+1 WHERE id=?", (e["value"], t, inc["id"]))
+                audit.append("HUB_EDIT_APPLIED", inc["id"], {"changes": {"destination": {"from": inc["destination"], "to": e["value"]}}, "by": e["by_name"],
+                                                            "hub_edit": e["id"], "conflict": bool(clash)}, e["by_name"] or "Hospital", ts=t, con=c)
+                _enqueue(c, "incident", inc["id"], inc["id"], {"op": "hub_edit_applied", "destination": e["value"]}, now())
+            c.execute("INSERT INTO settings(key,value) VALUES('hub_edit_cursor',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(e["id"]),))
+    if conflicts:
+        db.set_setting("sync_conflicts", str(int(db.setting("sync_conflicts", "0") or 0) + conflicts))
+    return conflicts
+
+
+def start_autosync(every: float = 3.0) -> None:
+    """Sends records by itself: seconds after signing, and as soon as the hub can be reached again after a dead zone."""
+    global _AUTO
+    if _AUTO is not None or os.environ.get("FIELDSCRIBE_AUTOSYNC", "1") == "0":
+        return
+
+    def loop():
+        fails, last = 0, 0.0
+        while True:
+            time.sleep(every if not fails else min(30.0, every * 2 ** min(fails, 4)))
+            try:
+                if not is_online():
+                    fails = 0
+                    continue
+                waiting = db.q1("SELECT 1 x FROM outbox WHERE status='queued' LIMIT 1")
+                if waiting or fails or time.monotonic() - last > 12:      # every 12 s even when idle, to collect hospital edits
+                    fails = 0 if run_sync().get("ok") else fails + 1
+                    last = time.monotonic()
+            except Exception:
+                fails += 1
+    _AUTO = threading.Thread(target=loop, daemon=True, name="autosync")
+    _AUTO.start()
 
 
 def simulate_hub_edit(iid: str) -> dict:
-    """Demo: the ED hub edits the incident header while the ambulance is offline."""
+    """Drill: the hospital redirects this ambulance (the same call the hospital hub's own screen makes)."""
     from . import hub
-    inc = db.q1("SELECT version FROM incidents WHERE id=?", (iid,))
+    inc = db.q1("SELECT destination FROM incidents WHERE id=?", (iid,))
     if not inc:
         raise KeyError(iid)
+    to = next(x["name"] for x in HOSPITALS if x["name"] != inc["destination"])
     h = hub.open_hub()
-    h.set_version(iid, inc["version"] + 5)
-    h.commit()
+    h.add_edit(iid, "destination", to, "Hospital desk (drill)")
     h.close()
-    return {"ok": True, "hub_version": inc["version"] + 5, "hub": hub.engine()}
+    return {"ok": True, "destination": to, "hub": hub.engine()}
+
+
+def revision() -> str:
+    """Changes whenever anything a screen shows has changed. Screens poll this and reload at once."""
+    a = db.q1("SELECT (SELECT COALESCE(MAX(seq),0) FROM ledger) s, (SELECT COUNT(*) FROM ledger) n, (SELECT COALESCE(SUM(version),0) FROM incidents) v, "
+              "(SELECT COUNT(*) FROM outbox WHERE status='queued') q, (SELECT COUNT(*) FROM mci_events WHERE closed_at IS NULL) m")
+    return "-".join(str(x) for x in a.values()) + f"-{db.setting('online', '1')}-{1 if db.setting('sync_error') else 0}-{db.setting('drill', '0')}"
 
 
 # ------------------------------------------------------------------ analytics
@@ -380,7 +518,7 @@ def analytics() -> dict:
     routes = Counter((db.jload(e["payload"], {}) or {}).get("route") for e in ents if e["kind"] == "medication")
     flags = Counter(f["code"] for e in ents for f in db.jload(e["flags"], []))
     conf_bins = Counter(min(9, int((e["confidence"] or 0) * 10)) for e in ents)
-    triage = Counter(i.get("triage") or "UNTRIAGED" for i in incs)
+    triage = Counter(i["severity"]["shown"] or "UNTRIAGED" for i in incs)
     status = Counter(i["status"] for i in incs)
     complaints = Counter(i.get("complaint") or "Other" for i in incs)
     cap = [r["capture_ms"] for r in recs if r["capture_ms"]]
@@ -414,7 +552,7 @@ def analytics() -> dict:
         "complaints": [{"name": k, "count": c} for k, c in complaints.most_common(8)],
         "hospitals": HOSPITALS,
         "fleet": [{"id": i["id"], "vehicle": i["vehicle"], "lat": i["lat"], "lng": i["lng"], "status": i["status"],
-                   "triage": i.get("triage"), "destination": i.get("destination"), "eta_min": i.get("eta_min"),
+                   "triage": i["severity"]["shown"], "destination": i.get("destination"), "eta_min": i.get("eta_min"),
                    "complaint": i.get("complaint")} for i in incs if i.get("lat")],
     }
 

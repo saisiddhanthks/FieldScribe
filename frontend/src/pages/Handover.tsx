@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { FileDown, Braces, CheckCheck, AlertOctagon } from 'lucide-react'
 import clsx from 'clsx'
-import { api, download, ROUTE_LABEL, VITAL_COLOR, VITAL_LABEL } from '../lib/api'
+import { api, download, fmtDT, fmtShort, ROUTE_LABEL, VITAL_COLOR, VITAL_LABEL } from '../lib/api'
 import { Empty, FlagLine, Numeric, Panel, Spinner, Status, Triage, useFetch, useToast } from '../components/ui'
 import { Readiness } from '../components/Clinical'
 import { useAuth } from '../components/Auth'
@@ -20,10 +20,10 @@ export default function Handover() {
   const [now, setNow] = useState(Date.now())
   useEffect(() => { const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t) }, [])
   const incoming = useMemo(() => (incs || []).filter((i: any) => i.status === 'transporting' || i.status === 'on_scene')
-    .sort((a: any, b: any) => (PRI[a.triage] ?? 3) - (PRI[b.triage] ?? 3)), [incs])
+    .sort((a: any, b: any) => (PRI[a.severity?.shown] ?? 3) - (PRI[b.severity?.shown] ?? 3)), [incs])
   const done = (incs || []).filter((i: any) => i.status === 'handed_over').slice(0, 6)
   useEffect(() => { if (!sel && incoming.length) setSel(incoming[0].id) }, [incoming, sel])
-  const { data: inc, reload: reloadInc } = useFetch(() => sel ? api.incident(sel) : Promise.resolve(null), [sel])
+  const { data: inc, reload: reloadInc } = useFetch(() => sel ? api.incident(sel) : Promise.resolve(null), [sel], 10000)
   const { user, authOn, can } = useAuth()
   const [by, setBy] = useState('Dr. A. Rao (ED)')
   const ack = async () => {
@@ -56,7 +56,7 @@ export default function Handover() {
                     sel === i.id ? 'border-spo2/60 bg-spo2/[.05]' : 'border-line bg-black hover:border-line2')}>
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
-                        <div className="flex gap-1.5"><Triage t={i.triage} /><Status s={i.status} /></div>
+                        <div className="flex gap-1.5"><Triage t={i.triage} sev={i.severity} /><Status s={i.status} /></div>
                         <div className="font-medium mt-1.5 truncate">{i.complaint || 'Assessment pending'}</div>
                         <div className="text-[13px] text-dim truncate">{i.patient?.age != null ? `${i.patient.age} y ${i.patient.sex || ''} · ` : ''}{i.vehicle}</div>
                         <div className="text-[12px] text-faint truncate">→ {i.destination}</div>
@@ -82,7 +82,7 @@ export default function Handover() {
         <div className="grid gap-2 md:grid-cols-2 xl:grid-cols-3">
           {done.map((i: any) => (
             <Link key={i.id} to={`/incidents/${i.id}`} className="rounded-md border border-line bg-black p-3 hover:border-line2 flex items-center justify-between gap-2">
-              <div className="min-w-0"><div className="font-medium truncate">{i.complaint}</div><div className="text-[13px] text-dim truncate">{i.handover_by} · {i.destination}</div></div>
+              <div className="min-w-0"><div className="font-medium truncate">{i.complaint}</div><div className="text-[13px] text-dim truncate">{i.handover_by} · {fmtDT(i.handover_at)}</div></div>
               <a href={api.pdfUrl(i.id)} onClick={e => e.stopPropagation()} className="btn-ghost h-8 px-2" aria-label="Download PDF"><FileDown size={15} /></a>
             </Link>
           ))}
@@ -110,12 +110,13 @@ function Summary({ inc, by, setBy, ack, who, allowed }: any) {
   ]
   return (
     <>
-      <Panel title={<span className="flex items-center gap-2">{inc.complaint || 'Incoming patient'} <Triage t={inc.triage} /></span>}
-        sub={`${inc.dispatch_id} · ${inc.vehicle} · ${inc.crew}`}
+      <Panel title={<span className="flex items-center gap-2">{inc.complaint || 'Incoming patient'} <Triage t={inc.triage} sev={inc.severity} /></span>}
+        sub={`${inc.dispatch_id} · ${inc.vehicle} · ${inc.crew} · opened ${fmtDT(inc.created_at)}`}
         actions={<>
           <a className="btn-sec h-8" href={api.pdfUrl(inc.id)}><FileDown size={14} />PDF</a>
           <button className="btn-sec h-8" onClick={async () => download(`${inc.dispatch_id}_fhir.json`, await api.fhir(inc.id))}><Braces size={14} />FHIR</button>
         </>}>
+        {inc.severity?.reasons?.length > 0 && <p className="text-[14px] mb-3"><b>{inc.severity.meaning.title}.</b> <span className="text-dim">{inc.severity.reasons.join('. ')}.</span></p>}
         {(p.allergies?.length || crit.length) ? (
           <div className="rounded-md border border-alarm/50 bg-alarm/[.07] px-3 py-2.5 mb-3 flex items-start gap-2.5">
             <AlertOctagon size={18} className="text-alarm mt-0.5 shrink-0" />
@@ -133,7 +134,7 @@ function Summary({ inc, by, setBy, ack, who, allowed }: any) {
           </dl>
           <div className="grid grid-cols-2 gap-2 content-start">
             {['hr', 'spo2', 'bp', 'gcs', 'rr', 'glucose'].filter(n => latest[n]).slice(0, 4).map(n => (
-              <Numeric key={n} size="md" label={VITAL_LABEL[n]} value={latest[n].value} unit={latest[n].unit} color={VITAL_COLOR[n]} hint={latest[n].time ? `at ${latest[n].time}` : undefined} />
+              <Numeric key={n} size="md" label={VITAL_LABEL[n]} value={latest[n].value} unit={latest[n].unit} color={VITAL_COLOR[n]} hint={fmtShort(latest[n].at)} />
             ))}
           </div>
         </div>
@@ -145,7 +146,7 @@ function Summary({ inc, by, setBy, ack, who, allowed }: any) {
               <thead><tr><th>Time</th><th>Medication</th><th>Dose</th><th>Route</th><th>Status</th></tr></thead>
               <tbody>{meds.map((m: any) => (
                 <tr key={m.id}>
-                  <td className="num text-[16px]">{m.payload.time}</td>
+                  <td className="num text-[16px] whitespace-nowrap">{fmtShort(m.at)}</td>
                   <td className="font-medium">{m.payload.drug}<div className="text-[12px] text-faint">RxNorm {m.payload.rxnorm || 'unmapped'}</div></td>
                   <td className="num text-[16px]">{m.payload.rate || (m.payload.dose != null ? `${m.payload.dose} ${m.payload.unit}` : '—')}</td>
                   <td className="text-dim">{ROUTE_LABEL[m.payload.route] || m.payload.route}</td>
@@ -155,7 +156,7 @@ function Summary({ inc, by, setBy, ack, who, allowed }: any) {
             </table>
           </div>
         )}
-        {procs.length > 0 && <div className="flex flex-wrap gap-1.5 mt-3">{procs.map((x: any) => <span key={x.id} className="chip bg-spo2/10 text-spo2">{x.payload.time} {x.payload.procedure}</span>)}</div>}
+        {procs.length > 0 && <div className="flex flex-wrap gap-1.5 mt-3">{procs.map((x: any) => <span key={x.id} className="chip bg-spo2/10 text-spo2">{fmtShort(x.at)} · {x.payload.procedure}</span>)}</div>}
         {inc.alerts.filter((a: any) => a.level === 'warning').length > 0 && <div className="mt-3 space-y-1">{inc.alerts.filter((a: any) => a.level === 'warning').slice(0, 4).map((a: any, i: number) => <FlagLine key={i} f={a} />)}</div>}
       </Panel>
       <Panel title="Handover readiness" sub="Checked against the signed record before you accept the patient">

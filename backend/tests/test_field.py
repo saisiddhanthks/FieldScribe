@@ -86,7 +86,7 @@ def test_mass_casualty_flow():
         if cur:
             c.post(f"/api/mci/{cur['id']}/close")
         ev = c.post("/api/mci", json={"name": "Bus overturned", "place": "Hosur Road", "lat": 12.9, "lng": 77.62}).json()
-        assert c.post("/api/mci", json={"name": "again"}).status_code == 400
+        assert c.post("/api/mci", json={"name": "Bus overturned", "place": "Hosur Road"}).status_code == 400      # same one twice
         for t in ("RED", "YELLOW", "GREEN", "GREEN"):
             r = c.post(f"/api/mci/{ev['id']}/casualty", json={"triage": t, "note": "adult"}).json()
         assert r["tag"] == "T-04"

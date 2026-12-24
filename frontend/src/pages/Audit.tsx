@@ -2,20 +2,22 @@ import { useEffect, useMemo, useState } from 'react'
 import { motion } from 'framer-motion'
 import { ShieldCheck, ShieldAlert, RotateCcw, Skull, RefreshCw, Link2, Check, X, Minus, Laptop, Lock, Loader2, Eraser, Scissors, UserX, Hash as HashIcon } from 'lucide-react'
 import clsx from 'clsx'
-import { api } from '../lib/api'
+import { api, fmtDT } from '../lib/api'
 import { JsonView, Panel, Spinner, useFetch, useToast } from '../components/ui'
 import { useAuth } from '../components/Auth'
+import { Link } from 'react-router-dom'
 
 const EVENT_COLOR: Record<string, string> = {
   INCIDENT_OPENED: '#ffa733', RECORD_SIGNED: '#3ee07f', INCIDENT_UPDATED: '#35d0f0', HANDOVER_ACK: '#c08bff',
-  ENTRY_AMENDED: '#f3cf3a', ENTRY_VOIDED: '#ff8f6b', HISTORY_NOTED: '#c08bff', VOICE_ENROLLED: '#8a979f',
+  HUB_EDIT_APPLIED: '#35d0f0', MCI_TRIAGED: '#ff8f6b', ENTRY_AMENDED: '#f3cf3a', ENTRY_VOIDED: '#ff8f6b', HISTORY_NOTED: '#c08bff', VOICE_ENROLLED: '#8a979f',
 }
-const ATTACK_ICON: Record<string, any> = { edit: Skull, rehash: HashIcon, signer: UserX, delete: Eraser, truncate: Scissors }
+const ATTACK_ICON: Record<string, any> = { edit: Skull, rehash: HashIcon, record: Laptop, signer: UserX, delete: Eraser, truncate: Scissors }
 const CHECKS: [string, string, string][] = [
   ['order', 'Sequence', 'Block numbers run on with no gap: a deleted block leaves a hole'],
   ['payload', 'Payload hash', 'SHA-256 of the stored clinical payload equals the hash written when it was signed'],
   ['header', 'Block hash', 'SHA-256 of the header (number, time, incident, event, payload hash, previous hash, signer)'],
   ['link', 'Link', 'This block stores the hash of the block before it, so history cannot be re-ordered or re-written'],
+  ['record', 'Patient record', 'What the patient record shows is exactly what was signed here'],
   ['signature', 'Ed25519 signature', 'Signed with this device’s private key: re-hashing an edited block cannot forge it'],
 ]
 const BROWSER_NAME: Record<string, string> = { order: 'sequence gap', payload: 'payload hash', header: 'block hash', link: 'link', signature: 'signature' }
@@ -63,22 +65,24 @@ export default function Audit() {
   const toast = useToast()
   const { can } = useAuth()
   const admin = can('admin')
-  const { data: blocks, reload } = useFetch(() => api.ledgerAll(2000), [])
-  const { data: v, reload: rv } = useFetch(() => api.verify(true), [])
+  const { data: blocks, reload } = useFetch(() => api.ledgerAll(2000), [], 30000)
+  const { data: v, reload: rv } = useFetch(() => api.verify(true), [], 30000)
   const { data: atk } = useFetch(() => api.attacks(), [])
   const [sel, setSel] = useState<any>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [last, setLast] = useState<any>(null)
   const [bv, setBv] = useState<any>(null)
+  const [others, setOthers] = useState(false)
   const bad = useMemo(() => new Map<number, string[]>((v?.problems || []).map((p: any) => [p.seq, p.issues])), [v])
   const checks = useMemo(() => new Map<number, any>((v?.checks || []).map((c: any) => [c.seq, c])), [v])
   useEffect(() => { if (blocks) setSel((s: any) => blocks.find((b: any) => b.seq === s?.seq) || (last ? blocks.find((b: any) => b.seq === last.seq) : null) || blocks[0]) }, [blocks])
   const refresh = async () => { await Promise.all([reload(), rv()]); setBv(null); window.dispatchEvent(new Event('fs:refresh')) }
-  const tamper = async (mode: string) => {
+  const tamper = async (mode: string, entry?: string, dose?: number) => {
     setBusy(mode)
     try {
-      const r: any = await api.tamper(mode)
-      setLast(r.tamper)
+      const r: any = await api.tamper(mode, entry, dose)
+      setLast({ ...r.tamper, caught: r.verify.problems.find((p: any) => p.seq === r.tamper.seq)?.issues || r.verify.problems[0]?.issues })
+      setSel({ seq: r.tamper.seq })            // show the block that was attacked, not whatever was open before
       toast('err', `Attack: ${r.tamper.change}. ${r.verify.valid ? 'Not detected?!' : `Caught at block #${r.verify.first_bad_seq}.`}`)
       await refresh()
     } catch (e: any) { toast('err', e.message) } finally { setBusy(null) }
@@ -93,7 +97,8 @@ export default function Audit() {
     setBusy('browser')
     try { setBv(await browserVerify(blocks, atk.public_key)) } catch (e: any) { toast('err', 'Browser check failed: ' + e.message) } finally { setBusy(null) }
   }
-  const asc = useMemo(() => [...(blocks || [])].reverse(), [blocks])
+  const hidden = (blocks || []).filter((b: any) => b.redacted).length
+  const asc = useMemo(() => [...(blocks || [])].filter((b: any) => others || !b.redacted).reverse(), [blocks, others])
   const firstBad = v?.first_bad_seq
   const shown = asc.length > 160 ? asc.slice(-160) : asc
 
@@ -114,7 +119,7 @@ export default function Audit() {
               <div className="min-w-0">
                 <div className={clsx('font-num text-[34px] font-semibold leading-none', v.valid ? 'text-hr' : 'text-alarm')}>{v.valid ? 'Chain verified' : `Tampering at block #${firstBad}`}</div>
                 <div className="text-dim mt-1.5 text-[14px]">{v.blocks} blocks replayed · {v.algorithm}</div>
-                <div className="text-[13px] text-faint mt-0.5">Device key {v.key_id} · checked {new Date(v.verified_at).toLocaleTimeString('en-GB')}
+                <div className="text-[13px] text-faint mt-0.5">Device key {v.key_id} · checked {fmtDT(v.verified_at, true)}
                   {v.checkpoint && ` · signed head #${v.checkpoint.seq}`}</div>
               </div>
             </div>
@@ -140,8 +145,10 @@ export default function Audit() {
         <Panel className="col-span-12 lg:col-span-7" title="Tamper drill" sub={admin ? 'Attack the database directly, bypassing the app, the way an insider might. Each one is caught differently.' : 'Supervisors run the drill; everyone can watch and verify'}>
           {admin ? (
             <>
-              <div className="grid sm:grid-cols-2 gap-2">
-                {(atk?.attacks || []).map((a: any) => {
+              <DoseDrill disabled={!!busy || v?.valid === false} busy={busy} rev={blocks} onRun={tamper} />
+              <div className="text-[13px] text-dim mt-4 mb-1.5">Other attacks</div>
+              <div className="grid sm:grid-cols-3 gap-2">
+                {(atk?.attacks || []).filter((a: any) => !['edit', 'record', 'rehash'].includes(a.mode)).map((a: any) => {
                   const I = ATTACK_ICON[a.mode] || Skull
                   return (
                     <button key={a.mode} className="btn-danger justify-start h-auto py-2 text-left" disabled={!!busy || v?.valid === false} onClick={() => tamper(a.mode)}>
@@ -154,7 +161,19 @@ export default function Audit() {
                 <button className="btn-sec" disabled={!!busy || v?.valid !== false} onClick={restore}>{busy === 'restore' ? <Loader2 size={15} className="animate-spin" /> : <RotateCcw size={15} />}Restore original</button>
                 <button className="btn-ghost" onClick={refresh} disabled={!!busy}><RefreshCw size={15} />Re-verify</button>
               </div>
-              {last && <p className="text-[13px] text-dim mt-2.5">Last attack: <b className="text-ink">{last.change}</b> (block #{last.seq}). Select the red block below to see which check failed.</p>}
+              {last && v?.valid === false && (
+                <div className="mt-3 rounded-md border border-alarm/50 bg-alarm/[.07] p-3 text-[14px]" role="status">
+                  <div><b>Attack:</b> {last.change} (block #{last.seq}).</div>
+                  {last.before != null && (
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 my-2 num text-[24px] font-semibold">
+                      <span className="text-hr">{last.before} {last.unit}</span><span className="text-[13px] font-sans font-normal text-dim">signed</span>
+                      <span className="text-faint">→</span>
+                      <span className="text-alarm">{last.after} {last.unit}</span><span className="text-[13px] font-sans font-normal text-dim">now shown on the <Link className="text-spo2 underline" to={`/incidents/${last.incident_id}`}>incident page</Link></span>
+                    </div>
+                  )}
+                  <div className="text-alarm"><b>Caught:</b> {(last.caught || []).join('; ')}</div>
+                </div>
+              )}
               {v?.valid === false && !last && <p className="text-[13px] text-warn mt-2.5">The chain is already broken. Restore it before running another attack.</p>}
             </>
           ) : (
@@ -167,6 +186,7 @@ export default function Audit() {
       </div>
 
       <Panel title="Chain" sub={`Oldest on the left${asc.length > shown.length ? ` (newest ${shown.length} of ${asc.length} shown)` : ''}. Each block stores the hash of the one before it.`}>
+        {hidden > 0 && <button className="text-[13px] text-spo2 mb-1" onClick={() => setOthers(o => !o)}>{others ? 'Show only my patients' : `Show all ${blocks!.length} blocks (other patients appear as hashes only)`}</button>}
         {!blocks ? <Spinner /> : (
           <div className="overflow-x-auto pb-2">
             <div className="flex items-center gap-0 min-w-max py-2">
@@ -174,13 +194,13 @@ export default function Audit() {
                 const isBad = bad.has(b.seq)
                 const afterBad = firstBad != null && b.seq > firstBad && !isBad
                 const c = isBad ? '#ff4b4b' : EVENT_COLOR[b.event_type] || '#8a979f'
-                const gap = i > 0 && b.seq !== shown[i - 1].seq + 1
+                const gap = i > 0 && b.seq !== shown[i - 1].seq + 1 && (others || !hidden) && v?.valid === false
                 return (
                   <div key={b.seq} className="flex items-center">
                     {i > 0 && (gap
                       ? <div className="w-10 flex items-center justify-center text-alarm text-[11px] font-mono" title="Missing blocks">✂ gap</div>
                       : <div className="w-6 h-px" style={{ background: isBad && bad.get(b.seq)?.some(x => x.includes('link')) ? '#ff4b4b' : '#242e36' }} />)}
-                    <button onClick={() => setSel(b)} title={`#${b.seq} ${b.event_type}${isBad ? ' · ' + bad.get(b.seq)!.join('; ') : ''}`}
+                    <button onClick={() => setSel(b)} title={`#${b.seq} · ${fmtDT(b.ts, true)} · ${b.done}${isBad ? ' · ' + bad.get(b.seq)!.join('; ') : ''}`}
                       className={clsx('w-[86px] rounded-md border p-2 text-left transition-colors', sel?.seq === b.seq ? 'bg-raise' : 'bg-black', afterBad && 'opacity-60')}
                       style={{ borderColor: isBad ? '#ff4b4b' : sel?.seq === b.seq ? c : '#182027' }}>
                       <div className="flex items-center justify-between"><span className="num text-[18px] font-semibold" style={{ color: c }}>#{b.seq}</span>
@@ -204,9 +224,23 @@ export default function Audit() {
         </div>
       </Panel>
 
-      {sel && (
+      {!!blocks && (
+        <Panel title="What was done, and when" sub="One line per block, read from the signed contents">
+          <ol className="max-h-[360px] overflow-auto divide-y divide-line">
+            {[...asc].reverse().map((b: any) => (
+              <li key={b.seq}><button onClick={() => setSel(b)} className={clsx('w-full text-left grid grid-cols-[52px_1fr] md:grid-cols-[52px_170px_1fr_180px] gap-x-3 py-2 px-1 items-baseline text-[14px] hover:bg-raise/50', sel?.seq === b.seq && 'bg-raise', bad.has(b.seq) && 'text-alarm')}>
+                <span className="num text-[17px] font-semibold">#{b.seq}</span><span className="text-[13px] text-dim">{fmtDT(b.ts, true)}</span>
+                <span className="col-start-2 md:col-start-auto">{b.done}</span><span className="hidden md:block text-[13px] text-dim truncate">{b.signer}</span>
+              </button></li>
+            ))}
+          </ol>
+        </Panel>
+      )}
+
+      {sel?.hash && (
         <div className="grid grid-cols-12 gap-4">
-          <Panel className="col-span-12 lg:col-span-5" title={`Block #${sel.seq}`} sub={`${label(sel.event_type)} · ${new Date(sel.ts).toLocaleString('en-GB')}`}>
+          <Panel className="col-span-12 lg:col-span-5" title={`Block #${sel.seq}`} sub={`${label(sel.event_type)} · ${fmtDT(sel.ts, true)}`}>
+            <div className="rounded-md bg-raise/60 px-3 py-2.5 mb-3"><div className="text-[12.5px] text-dim">What was done</div><div className="text-[15px]">{sel.done}</div></div>
             <dl className="space-y-2.5 text-[13px]">
               {[['Incident', sel.incident_id || '—'], ['Signer', sel.signer], ['Key id', sel.key_id], ['Header', sel.hv >= 2 ? 'v2 (signer sealed)' : 'v1']].map(([k, val]) => (
                 <div key={k} className="grid grid-cols-[110px_1fr]"><dt className="text-dim">{k}</dt><dd>{val}</dd></div>
@@ -225,7 +259,7 @@ export default function Audit() {
                     {ok === false ? <X size={15} className="text-alarm mt-0.5 shrink-0" /> : ok ? <Check size={15} className="text-hr mt-0.5 shrink-0" /> : <Minus size={15} className="text-faint mt-0.5 shrink-0" />}
                     <div><span className={ok === false ? 'text-alarm font-medium' : 'text-ink'}>{name}</span>
                       {k === 'payload' && sel.redacted && <span className="text-faint"> · payload not visible to you (hash still checked)</span>}
-                      {bv && (k !== 'signature' || bv.sigSupported) && (k !== 'payload' || !sel.redacted) && (
+                      {bv && k !== 'record' && (k !== 'signature' || bv.sigSupported) && (k !== 'payload' || !sel.redacted) && (
                         <span className={clsx('ml-1.5 text-[12px]', bvBad?.includes(BROWSER_NAME[k]) ? 'text-alarm' : 'text-faint')}>· browser: {bvBad?.includes(BROWSER_NAME[k]) ? 'fails' : 'passes'}</span>)}
                       <div className="text-[12px] text-dim">{why}</div></div>
                   </div>
@@ -247,3 +281,39 @@ export default function Audit() {
   )
 }
 
+/** Pick a real signed dose, type a false one, and watch it get caught. */
+function DoseDrill({ disabled, busy, rev, onRun }: { disabled: boolean; busy: string | null; rev: any; onRun: (mode: string, entry: string, dose: number) => void }) {
+  const [doses, setDoses] = useState<any[] | null>(null)
+  const [id, setId] = useState('')
+  const [dose, setDose] = useState('')
+  const [how, setHow] = useState('record')
+  useEffect(() => { api.signedDoses().then(setDoses).catch(() => setDoses([])) }, [rev])
+  const pick = doses?.find(d => d.entry_id === id) || doses?.[0]
+  useEffect(() => { if (pick) setDose(String(pick.dose * 10)) }, [pick?.entry_id])
+  if (!doses) return <Spinner />
+  if (!pick) return <p className="text-[14px] text-dim">No signed dose yet. Sign a record that includes a drug dose, then come back.</p>
+  const n = Number(dose), ok = dose.trim() !== '' && n > 0 && n !== pick.dose
+  return (
+    <form className="space-y-2.5" onSubmit={e => { e.preventDefault(); if (ok && !disabled) onRun(how, pick.entry_id, n) }}>
+      <div className="font-medium text-[15px]">Tamper with a dose</div>
+      <div className="grid sm:grid-cols-[1fr_150px] gap-2">
+        <label className="text-[13px] text-dim">Signed dose
+          <select className="input mt-1" value={pick.entry_id} onChange={e => setId(e.target.value)}>
+            {doses.map(d => <option key={d.entry_id} value={d.entry_id}>#{d.seq} · {d.name} {d.dose} {d.unit} · {fmtDT(d.ts)}</option>)}
+          </select>
+        </label>
+        <label className="text-[13px] text-dim">Change it to ({pick.unit})
+          <input className="input mt-1 num" inputMode="decimal" value={dose} onChange={e => setDose(e.target.value.replace(/[^\d.]/g, ''))} />
+        </label>
+      </div>
+      <fieldset className="space-y-1 text-[14px]">
+        <legend className="text-[13px] text-dim mb-1">How the attacker does it</legend>
+        {[['record', 'Change only the patient record that staff read'], ['edit', 'Change the record and the ledger'], ['rehash', 'Change both and recompute the hashes to hide it']].map(([k, t]) => (
+          <label key={k} className="flex items-center gap-2 cursor-pointer"><input type="radio" name="how" className="accent-[#ff4b4b] w-4 h-4" checked={how === k} onChange={() => setHow(k)} />{t}</label>
+        ))}
+      </fieldset>
+      <button className="btn-danger" disabled={disabled || !ok}>{busy && ['record', 'edit', 'rehash'].includes(busy) ? <Loader2 size={15} className="animate-spin" /> : <Skull size={15} />}Change {pick.name} {pick.dose} to {dose || '…'} {pick.unit}</button>
+      {n === pick.dose && <p className="text-[13px] text-warn">That is the signed dose. Enter a different number.</p>}
+    </form>
+  )
+}

@@ -1,6 +1,6 @@
 /* FieldScribe service worker: keeps the app's screens on the device so it opens with no network.
    Patient data is never cached here; it lives in the local backend database. */
-const VERSION = 'fs-shell-v3'
+const VERSION = 'fs-shell-3.0'
 const SHELL = ['/', '/manifest.webmanifest', '/favicon.svg', '/icon-192.png', '/icon-512.png']
 
 self.addEventListener('install', e => {

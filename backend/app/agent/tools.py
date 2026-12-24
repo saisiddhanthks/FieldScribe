@@ -213,6 +213,10 @@ def log_care(iid: str, statement: str, ack: bool, ctx: dict) -> dict:
         why = "Only questions or plans, nothing reported as done." if original.strip() and not statement.strip() else \
             "No medication, procedure or vital sign recognised in the statement. Ask the EMT to restate drug, dose and route."
         return {"logged": False, "reason": why}
+    repeats = [e for e in r["entities"] if e.get("already_logged")]
+    r["entities"] = [e for e in r["entities"] if not e.get("already_logged")]
+    if repeats and not r["entities"] and not r["vitals"]:
+        return {"logged": False, "reason": "Already in the record, so nothing was added: " + ", ".join(e["fields"]["drug"]["value"] for e in repeats)}
     for e in r["entities"]:
         e["status"] = "withheld" if e["negated"] else "confirmed"
     crit_ids = {e["id"] for e in r["entities"] if any(f["level"] == "critical" for f in e["flags"])} if not ack else set()

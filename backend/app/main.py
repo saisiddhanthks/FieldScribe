@@ -23,7 +23,7 @@ from .agent import agent as copilot, protocols as protocol_cards  # noqa: E402
 from .nlp import lexicon as L
 from .nlp.ner import extract
 
-app = FastAPI(title="FieldScribe API", version="2.0.0",
+app = FastAPI(title="FieldScribe API", version="3.0.0",
               description="Offline voice-to-structured clinical record generator for first responders.")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 app.add_middleware(GZipMiddleware, minimum_size=2048)
@@ -76,6 +76,7 @@ def _startup():
         import threading
         threading.Thread(target=transformer_ner._load, daemon=True).start()  # warm DistilBERT in the background
     from . import localai
+    services.start_autosync()            # records send themselves; nobody has to press Sync
     localai.boot()                       # start Ollama + warm the local model in the background
     if os.environ.get("FIELDSCRIBE_AUTOSEED", "1") == "1" and not db.q1("SELECT id FROM incidents LIMIT 1"):
         from .seed import seed
@@ -509,6 +510,9 @@ def incident(iid: str):
     inc["clock"] = clock.timers(inc)
     from . import field
     inc["mlc_suggest"] = field.mlc_suggest(inc)
+    from . import timeline
+    inc["timeline"] = timeline.build(inc)
+    inc["sync"] = services.incident_sync(iid)
     field.log_access(iid, auth.CURRENT.get(), "viewed")
     return inc
 
@@ -555,6 +559,11 @@ class MciIn(BaseModel):
     place: str | None = None
     lat: float | None = None
     lng: float | None = None
+
+
+class CasualtiesIn(BaseModel):
+    counts: dict[str, int]
+    note: str | None = None
 
 
 class CasualtyIn(BaseModel):
@@ -634,7 +643,8 @@ def incident_access(iid: str):
 @app.get("/api/mci")
 def mci_get():
     from . import field
-    return {"active": field.mci_active()}
+    ev = field.mci_events()
+    return {"active": ev[0] if ev else None, "events": ev}
 
 
 @app.post("/api/mci")
@@ -647,6 +657,12 @@ def mci_post(body: MciIn):
 def mci_casualty(eid: str, body: CasualtyIn):
     from . import field
     return _field_call(field.mci_add, eid, body.triage, body.note or "", _actor(), body.start)
+
+
+@app.post("/api/mci/{eid}/casualties")
+def mci_casualties(eid: str, body: CasualtiesIn):
+    from . import field
+    return _field_call(field.mci_add_many, eid, body.counts, body.note or "", _actor())
 
 
 @app.post("/api/mci/retriage/{iid}")
@@ -770,6 +786,16 @@ def handover_pdf(iid: str):
                     headers={"Content-Disposition": f'attachment; filename="FieldScribe_{inc["dispatch_id"]}.pdf"'})
 
 
+@app.get("/api/incidents/{iid}/qr")
+def handover_qr(iid: str):
+    """The same QR as on the PDF, for the ED to scan straight off the screen with no network."""
+    from . import tls
+    inc, ents, vit = _bundle_parts(iid)
+    __import__("app.field", fromlist=["log_access"]).log_access(iid, auth.CURRENT.get(), "showed handover QR")
+    text = pdf.qr_text(inc, ents, vit, audit.verify())
+    return {"text": text, "svg": tls.qr_svg(text)}
+
+
 @app.post("/api/incidents/{iid}/hub-edit")
 def hub_edit(iid: str):
     try:
@@ -786,12 +812,15 @@ def ledger(incident_id: str | None = None, limit: int = 200):
                 + ("WHERE incident_id=? " if incident_id else "") + "ORDER BY seq DESC LIMIT ?",
                 (incident_id, min(max(limit, 1), 5000)) if incident_id else (min(max(limit, 1), 5000),))
     visible = _visible_ids()
+    from . import timeline
     for r in rows:
+        r["done"] = timeline.describe(r["event_type"], db.jload(r["payload"], {}))
         if visible is not None and r["incident_id"] and r["incident_id"] not in visible:
             # other crews' / hospitals' patients: the block's hashes and signature stay visible (so anyone can
             # still replay the chain), the clinical payload does not
             r["payload"] = {"redacted": True, "reason": "Outside your access: another crew's or hospital's patient"}
             r["redacted"] = True
+            r["done"] = "Another patient's record (outside your access)"
         else:
             r["payload_raw"] = r["payload"]          # exact bytes the payload hash commits to (lets the browser re-check it)
             r["payload"] = db.jload(r["payload"], {})
@@ -816,9 +845,14 @@ def ledger_attacks():
     return {"attacks": [{"mode": k, "label": v} for k, v in audit.ATTACKS.items()], "public_key": audit.public_key_b64(), "key_id": audit.key_id()}
 
 
+@app.get("/api/ledger/doses")
+def ledger_doses():
+    return audit.signed_doses()
+
+
 @app.post("/api/ledger/tamper")
-def ledger_tamper(seq: int | None = None, mode: str = "edit"):
-    t = audit.tamper(seq, mode)
+def ledger_tamper(seq: int | None = None, mode: str = "edit", entry_id: str | None = None, dose: float | None = None):
+    t = audit.tamper(seq, mode, entry_id, dose)
     if not t.get("ok"):
         raise HTTPException(400, t.get("error", "tamper failed"))
     return {"tamper": t, "verify": audit.verify(detail=True)}
@@ -830,6 +864,11 @@ def ledger_restore():
 
 
 # ------------------------------------------------------------------ sync / analytics / eval / lexicon
+
+@app.get("/api/changes")
+def changes():
+    return {"rev": services.revision()}
+
 
 @app.get("/api/sync")
 def sync():
@@ -927,7 +966,7 @@ def routes():
             progress = min(0.97, max(0.0, elapsed / eta_s)) if eta_s else 0.97
             pos = routing.along(r["coords"], progress)
             remaining = max(0, round(eta_s * (1 - progress)))
-        out.append({"incident_id": inc["id"], "vehicle": inc["vehicle"], "status": inc["status"], "triage": inc.get("triage"),
+        out.append({"incident_id": inc["id"], "vehicle": inc["vehicle"], "status": inc["status"], "triage": inc["severity"]["shown"],
                     "complaint": inc.get("complaint"), "destination": h["name"], "source": r["source"], "cached": r.get("cached"),
                     "coords": r["coords"], "distance_m": r["distance_m"], "duration_s": eta_s, "remaining_s": remaining,
                     "progress": round(progress, 3), "position": pos, "scene": [inc["lat"], inc["lng"]]})

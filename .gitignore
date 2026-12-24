@@ -14,3 +14,4 @@ backend/maps/
 frontend/tsconfig.tsbuildinfo
 *.log
 backend/data/certs/
+backend/hub_data/

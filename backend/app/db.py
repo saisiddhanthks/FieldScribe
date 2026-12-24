@@ -90,6 +90,7 @@ MIGRATIONS = [
     ("entries", "amends", "TEXT"), ("entries", "superseded_by", "TEXT"), ("entries", "change_reason", "TEXT"),
     ("entries", "changed_by", "TEXT"), ("entries", "changed_at", "TEXT"),
     ("users", "hospital", "TEXT"), ("incidents", "team", "TEXT"), ("ledger", "hv", "INTEGER"),
+    ("outbox", "uid", "TEXT"), ("incidents", "triage_source", "TEXT"), ("mci_events", "code", "TEXT"),
 ]
 
 

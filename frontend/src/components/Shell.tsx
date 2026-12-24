@@ -1,4 +1,4 @@
-import { ReactNode, useEffect, useState } from 'react'
+import { ReactNode, useEffect, useRef, useState } from 'react'
 import { NavLink, useLocation } from 'react-router-dom'
 import { ShieldCheck, Wifi, WifiOff, Menu, X, Lock, LogOut, Volume2, VolumeX, Search, Keyboard } from 'lucide-react'
 import { hintOf, labelOf, navFor, pageFor } from '../lib/nav'
@@ -7,7 +7,7 @@ import { useAuth } from './Auth'
 import { ClockBell } from './Clinical'
 import { readbackOn, setReadback, speak } from '../lib/speech'
 import clsx from 'clsx'
-import { api } from '../lib/api'
+import { api, fmtDT } from '../lib/api'
 import { useToast } from './ui'
 
 
@@ -35,7 +35,7 @@ export function Shell({ children }: { children: ReactNode }) {
   }
   useEffect(() => {
     refresh()
-    const t = setInterval(refresh, 5000)
+    const t = setInterval(refresh, 15000)
     const h = () => refresh()
     window.addEventListener('fs:refresh', h)
     return () => { clearInterval(t); window.removeEventListener('fs:refresh', h) }
@@ -44,10 +44,28 @@ export function Shell({ children }: { children: ReactNode }) {
     const next = !state?.online
     let r: any
     try { r = await api.setOnline(next) } catch (e: any) { toast('err', e.message); return }
-    toast(next ? 'ok' : 'info', next ? `Back online · ${r.sync?.synced_now ?? 0} items synced to ED hub` : 'Offline mode · records stay signed and queued on this device')
+    toast(next ? 'ok' : 'info', next ? `Signal back · ${r.sync?.synced_now ?? 0} items sent to ${r.sync?.where?.name || 'the hub'}` : 'Offline · records are signed here and send by themselves when signal returns')
     refresh(); window.dispatchEvent(new Event('fs:refresh'))
   }
+  // Live updates: ask every 2 s whether anything changed on the device; if so, every open screen reloads at once.
+  const rev = useRef<string | null>(null)
+  useEffect(() => {
+    let gone = false
+    const tick = async () => {
+      if (document.hidden) return
+      try {
+        const r = await api.changes()
+        if (!gone && rev.current !== null && rev.current !== r.rev) window.dispatchEvent(new Event('fs:refresh'))
+        rev.current = r.rev
+      } catch { /* signed out or restarting */ }
+    }
+    const t = setInterval(tick, 2000)
+    document.addEventListener('visibilitychange', tick)
+    return () => { gone = true; clearInterval(t); document.removeEventListener('visibilitychange', tick) }
+  }, [])
   const online = state?.online
+  const ST: Record<string, string> = { offline: 'Offline', unreachable: 'Hub unreachable', waiting: 'Sending', synced: 'Synced' }
+  const good = state?.state === 'synced' || state?.state === 'waiting'
   return (
     <div className="h-full flex">
       <aside className={clsx('fixed lg:static inset-y-0 left-0 z-40 w-[232px] shrink-0 bg-black border-r border-line flex flex-col transition-transform',
@@ -115,19 +133,20 @@ export function Shell({ children }: { children: ReactNode }) {
               {rb ? <Volume2 size={15} /> : <VolumeX size={15} />}
             </button>
             <button onClick={can('sync') ? toggle : undefined} disabled={!can('sync')} className={clsx('chip h-8 px-2.5 sm:px-3 text-[13px] border transition-colors whitespace-nowrap',
-              online ? 'text-hr border-hr/40 bg-hr/10' : 'text-warn border-warn/50 bg-warn/10', !can('sync') && 'cursor-default')}
-              title={can('sync') ? 'Toggle connectivity to simulate a dead zone' : 'Connection status of this device'}>
+              good ? 'text-hr border-hr/40 bg-hr/10' : 'text-warn border-warn/50 bg-warn/10', !can('sync') && 'cursor-default')}
+              title={`${state?.where?.text || ''}${state?.error ? ' ' + state.error : ''}${state?.last_sync ? ` Last sent ${fmtDT(state.last_sync)}.` : ''}${can('sync') ? ' Click to switch the signal off or on (dead-zone drill).' : ''}`}>
               {online ? <Wifi size={14} /> : <WifiOff size={14} />}
-              <span className="hidden sm:inline">{state?.down ? 'API unreachable' : online ? 'Online' : 'Offline'}</span>
-              {state?.queued ? <span className="num ml-1 px-1.5 rounded bg-black/40">{state.queued}<span className="hidden sm:inline"> queued</span></span> : null}
+              <span className="hidden sm:inline">{state?.down ? 'App not responding' : ST[state?.state] || '…'}</span>
+              {state?.queued ? <span className="num ml-1 px-1.5 rounded bg-black/40">{state.queued}<span className="hidden sm:inline"> waiting</span></span> : null}
             </button>
             <NavLink to="/audit" className={clsx('hidden md:inline-flex chip h-8 px-3 text-[13px] border whitespace-nowrap',
               state?.chain?.valid === false ? 'text-alarm border-alarm/50 bg-alarm/10' : 'text-ink border-line2')}>
               <ShieldCheck size={14} className={state?.chain?.valid === false ? 'text-alarm' : 'text-hr'} />
               {state?.chain ? (state.chain.valid ? `Chain intact · ${state.chain.blocks}` : `Break at #${state.chain.first_bad_seq}`) : 'Chain …'}
             </NavLink>
-            <div className="hidden sm:block num text-[22px] font-semibold text-ink tabular-nums w-[92px] text-right">
-              {clock.toLocaleTimeString('en-GB')}
+            <div className="hidden sm:block text-right leading-none w-[96px]">
+              <div className="num text-[20px] font-semibold text-ink tabular-nums">{clock.toLocaleTimeString('en-GB')}</div>
+              <div className="text-[11.5px] text-dim mt-0.5">{clock.toLocaleDateString('en-GB', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' })}</div>
             </div>
             {authOn && user && (
               <div className="flex items-center gap-1 pl-2 border-l border-line">

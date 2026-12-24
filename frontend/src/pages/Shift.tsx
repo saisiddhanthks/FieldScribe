@@ -1,7 +1,7 @@
 import { Link } from 'react-router-dom'
 import { Mic, Bot, Siren, UserCheck, ShieldCheck, RefreshCw, ChevronRight, Ambulance, History, Clock } from 'lucide-react'
 import clsx from 'clsx'
-import { api } from '../lib/api'
+import { api, fmtShort } from '../lib/api'
 import { useAuth } from '../components/Auth'
 import { ClockPanel } from '../components/Clinical'
 import { Empty, Panel, Spinner, Status, Triage, useFetch, useToast } from '../components/ui'
@@ -46,10 +46,10 @@ export default function Shift() {
             <div className="space-y-2.5">
               {active.map((i: any) => (
                 <div key={i.id} className="rounded-md border border-line bg-black/40 p-3 flex flex-wrap items-center gap-3">
-                  <Triage t={i.triage} />
+                  <Triage t={i.triage} sev={i.severity} />
                   <div className="min-w-0 flex-1">
                     <div className="font-medium truncate">{i.complaint || 'Assessment pending'}</div>
-                    <div className="text-[13px] text-dim truncate">{i.dispatch_id} · {i.place} · to {i.destination || 'destination not set'}
+                    <div className="text-[13px] text-dim truncate">{fmtShort(i.created_at)} · {i.place} · to {i.destination || 'destination not set'}
                       {i.patient?.age != null && ` · ${i.patient.age} y ${i.patient.sex || ''}`}</div>
                     {i.patient?.history && (i.patient.history.conditions?.length || i.patient.history.medications?.length) ? (
                       <div className="text-[12.5px] text-co2 mt-0.5 flex items-center gap-1 truncate"><History size={12} />
@@ -58,7 +58,7 @@ export default function Shift() {
                   </div>
                   <Status s={i.status} />
                   <div className="flex gap-1.5">
-                    <Link to="/capture" className="btn-sec h-8"><Mic size={14} />Capture</Link>
+                    <Link to={`/capture?incident=${i.id}`} className="btn-sec h-8"><Mic size={14} />Capture</Link>
                     <Link to={`/incidents/${i.id}`} className="btn-ghost h-8">Open<ChevronRight size={14} /></Link>
                   </div>
                 </div>
@@ -84,24 +84,24 @@ export default function Shift() {
           <Panel title="Due now" sub={due.length ? `${due.length} reminder${due.length > 1 ? 's' : ''}` : 'Nothing overdue'} actions={<Clock size={15} className="text-dim" />}>
             <ClockPanel timers={(clk?.timers || []).slice(0, 6)} compact />
           </Panel>
-          <Panel title="Records" sub="Signed on this laptop, queued for the hospital">
+          <Panel title="Records" sub={sync?.where?.text}>
             <div className="flex items-center justify-between text-[14px]">
               <span className={clsx('flex items-center gap-1.5', chain?.valid === false ? 'text-alarm' : 'text-hr')}><ShieldCheck size={15} />{chain ? (chain.valid ? `Chain intact · ${chain.blocks} blocks` : `Break at #${chain.first_bad_seq}`) : '…'}</span>
-              <span className="text-dim">{sync?.queued ?? 0} queued</span>
+              <span className="text-dim">{sync?.queued ? `${sync.queued} waiting` : sync?.last_sync ? `Sent ${fmtShort(sync.last_sync)}` : 'Nothing to send'}</span>
             </div>
             <button className="btn-sec h-8 mt-2.5" onClick={syncNow}><RefreshCw size={14} />Sync now</button>
           </Panel>
         </div>
       </div>
 
-      <Panel title="Handed over today" sub="Your recent patients">
+      <Panel title="Handed over" sub="Your recent patients">
         {!done.length ? <p className="text-[14px] text-dim">None yet.</p> : (
           <div className="divide-y divide-line">
             {done.map((i: any) => (
               <Link key={i.id} to={`/incidents/${i.id}`} className="flex items-center gap-3 py-2 hover:bg-raise/40 px-1 rounded">
-                <Ambulance size={15} className="text-dim" /><Triage t={i.triage} />
+                <Ambulance size={15} className="text-dim" /><Triage t={i.triage} sev={i.severity} />
                 <span className="truncate flex-1">{i.complaint || 'Patient'} · <span className="text-dim">{i.destination}</span></span>
-                <span className="text-[12px] text-faint">{i.handover_at ? new Date(i.handover_at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }) : ''}</span>
+                <span className="text-[12px] text-faint">{fmtShort(i.handover_at)}</span>
               </Link>
             ))}
           </div>

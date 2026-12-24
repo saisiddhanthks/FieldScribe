@@ -55,6 +55,42 @@ def _esc(v) -> str:
     return str(v or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+def _when(iso: str | None) -> str:
+    try:
+        return datetime.fromisoformat(iso).astimezone().strftime("%d %b %Y %H:%M")
+    except (TypeError, ValueError):
+        return "—"
+
+
+def qr_text(inc: dict, entries: list[dict], vitals: list[dict], verify: dict) -> str:
+    """What a phone camera shows when it scans the QR: the handover itself, readable with no network and no app.
+    Kept short so it scans easily from paper."""
+    from . import timeline as T
+    from .nlp import history as HX
+    p = inc.get("patient") or {}
+    now: dict = {}
+    for v in vitals:
+        now[v["name"]] = v
+    meds = [e for e in entries if e["kind"] == "medication" and e["status"] != "withheld"]
+    sev = inc.get("severity") or {}
+    clip = lambda s, n: s if len(s) <= n else s[:n - 3].rstrip(" ,;") + "..."        # noqa: E731
+    seq = max((b["seq"] for b in inc.get("ledger") or []), default=0)
+    h = next((b["hash"] for b in inc.get("ledger") or [] if b["seq"] == seq), "")
+    lines = [
+        "FIELDSCRIBE HANDOVER", f"{inc.get('dispatch_id')} | {_when(inc.get('updated_at'))}",
+        f"Triage: {sev.get('shown') or 'not assessed'}" + (" (suggested)" if sev.get("shown") and not sev.get("current") else ""),
+        f"Patient: {p.get('age', '?')} y {p.get('sex') or ''}".rstrip(), f"Problem: {clip(inc.get('complaint') or 'not recorded', 60)}",
+        "ALLERGY: " + (", ".join(p.get("allergies") or []) or p.get("allergies_status") or "not documented"),
+        "History: " + clip(HX.summary(p.get("history")) or "not recorded", 95).replace(" · ", "; "),
+        "Vitals: " + clip(", ".join(T.vital_text(v) for k, v in now.items() if k != "pupils") or "none", 95),
+        "Given: " + clip("; ".join(f"{T.entry_text(e['kind'], e['payload'], e['status'])} {e['payload'].get('time') or ''}".strip() for e in meds) or "nothing recorded", 190),
+        f"To: {inc.get('destination') or 'not set'} | {inc.get('vehicle')}",
+        f"Signed block {seq}, code {h[:12]}" + ("" if verify.get("valid") else " - INTEGRITY CHECK FAILED"),
+    ]
+    # plain ASCII keeps the code small, which is what makes it scan from paper
+    return "\n".join(lines).replace("→", "->").encode("ascii", "ignore").decode()
+
+
 def render(inc: dict, entries: list[dict], vitals: list[dict], alerts: list[dict], verify: dict, public_url: str = "") -> bytes:
     buf = io.BytesIO()
     doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=16 * mm, rightMargin=16 * mm, topMargin=14 * mm, bottomMargin=14 * mm,
@@ -62,10 +98,11 @@ def render(inc: dict, entries: list[dict], vitals: list[dict], alerts: list[dict
     S = _styles()
     pat = inc.get("patient") or {}
     wf = inc.get("workflow") or {}
+    sev = inc.get("severity") or {"shown": inc.get("triage"), "current": inc.get("triage"), "meaning": {"title": ""}}
     story = []
     head = [[Paragraph("FieldScribe · ED Handover Note", S["h1"]),
-             Paragraph(f"<b>Triage</b> {inc.get('triage') or '—'}", ParagraphStyle("t", parent=S["body"], alignment=2,
-                       textColor=RED if inc.get("triage") == "RED" else AMBER if inc.get("triage") == "YELLOW" else ACCENT, fontSize=11))]]
+             Paragraph(f"<b>Triage</b> {sev.get('shown') or '—'}" + (f"<br/><font size=8>{sev['meaning']['title']}{'' if sev.get('current') else ' (suggested)'}</font>" if sev.get("shown") else ""), ParagraphStyle("t", parent=S["body"], alignment=2,
+                       textColor=RED if sev.get("shown") == "RED" else AMBER if sev.get("shown") == "YELLOW" else ACCENT, fontSize=12, leading=14))]]
     ht = Table(head, colWidths=[130 * mm, 48 * mm])
     ht.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LINEBELOW", (0, 0), (-1, 0), 1.2, ACCENT)]))
     story += [ht, Spacer(0, 3),
@@ -75,13 +112,13 @@ def render(inc: dict, entries: list[dict], vitals: list[dict], alerts: list[dict
     # ATMIST summary
     meds = [e for e in entries if e["kind"] == "medication" and e["status"] != "withheld"]
     procs = [e for e in entries if e["kind"] == "procedure"]
-    tx = ", ".join(f"{e['payload'].get('drug')} {e['payload'].get('dose') or ''}{e['payload'].get('unit') or '' if e['payload'].get('dose') else ''} "
-                   f"{e['payload'].get('route') or ''}".strip() for e in meds) or "None recorded"
+    from . import timeline as T
+    tx = ", ".join(T.entry_text(e["kind"], e["payload"], e["status"]) for e in meds) or "None recorded"
     tx += ("; " + ", ".join(e["payload"].get("procedure") for e in procs)) if procs else ""
     latest = {}
     for v in vitals:
-        latest[v["name"]] = f"{v['value']}{v.get('unit') or ''}"
-    signs = ", ".join(f"{k.upper()} {v}" for k, v in latest.items()) or "Not recorded"
+        latest[v["name"]] = T.vital_text(v)
+    signs = ", ".join(latest.values()) or "Not recorded"
     age = pat.get("age")
     atmist = [
         ["A", "Age / sex", f"{age if age is not None else '?'} y · {pat.get('sex') or 'unknown'}" + (f" · {pat['weight_kg']:g} kg" if pat.get('weight_kg') else "")],
@@ -127,7 +164,7 @@ def render(inc: dict, entries: list[dict], vitals: list[dict], alerts: list[dict
                             f"Capacity: {'patient has capacity' if rf.get('capacity') == 'yes' else 'decision by representative'}. "
                             f"Signed by {_esc(rf.get('signed_by'))} ({_esc(rf.get('relation') or 'self')})"
                             + (f", witness {_esc(rf.get('witness'))}" if rf.get("witness") else "")
-                            + f". Recorded by {_esc(rf.get('recorded_by'))} at {rf.get('recorded_at')}. "
+                            + f". Recorded by {_esc(rf.get('recorded_by'))} on {_when(rf.get('recorded_at'))}. "
                             f"Signature SHA-256 {rf.get('signature_sha256', '')[:16]}… sealed in the audit ledger.", S["body"])]
         try:
             import base64
@@ -140,30 +177,30 @@ def render(inc: dict, entries: list[dict], vitals: list[dict], alerts: list[dict
     # 108 timeline
     labels = [("call_received", "Call"), ("at_scene", "At scene"), ("patient_contact", "Pt contact"),
               ("left_scene", "Left scene"), ("at_hospital", "At hospital"), ("handover", "Handover")]
-    story += [Paragraph("108 workflow timeline", S["h2"]),
+    story += [Paragraph(f"108 workflow timeline ({_when(inc.get('created_at'))[:11]})", S["h2"]),
               _table([[l for _, l in labels], [wf.get(k) or "—" for k, _ in labels]], [29.6 * mm] * 6)]
 
     # medications
-    rows = [["Time", "Medication", "Dose", "Route", "RxNorm", "Status", "Conf."]]
+    rows = [["Date and time", "Medication", "Dose", "Route", "RxNorm", "Status", "Conf."]]
     for e in [x for x in entries if x["kind"] == "medication"]:
         p = e["payload"]
         dose = p.get("rate") or (f"{p.get('dose'):g} {p.get('unit')}" if isinstance(p.get("dose"), (int, float)) else "—")
-        rows.append([p.get("time") or e.get("time") or "—", p.get("drug"), dose, p.get("route") or "—",
+        rows.append([_when(e.get("at")), p.get("drug"), dose, p.get("route") or "—",
                      p.get("rxnorm") or "—", "WITHHELD" if e["status"] == "withheld" else ("edited" if e.get("edited") else "confirmed"),
                      f"{(e.get('confidence') or 0):.0%}"])
-    story += [Paragraph("Medications administered", S["h2"]), _table(rows, [16 * mm, 40 * mm, 26 * mm, 16 * mm, 20 * mm, 38 * mm, 22 * mm])]
+    story += [Paragraph("Medications administered", S["h2"]), _table(rows, [31 * mm, 36 * mm, 26 * mm, 15 * mm, 19 * mm, 33 * mm, 18 * mm])]
     if procs:
-        rows = [["Time", "Procedure", "Details", "Code"]]
+        rows = [["Date and time", "Procedure", "Details", "Code"]]
         for e in procs:
             p = e["payload"]
             det = ", ".join(str(p[k]) for k in ("device", "site", "energy") if p.get(k)) or "—"
-            rows.append([p.get("time") or e.get("time") or "—", p.get("procedure"), det, p.get("snomed") or "—"])
-        story += [Paragraph("Procedures", S["h2"]), _table(rows, [16 * mm, 60 * mm, 70 * mm, 32 * mm])]
+            rows.append([_when(e.get("at")), p.get("procedure"), det, p.get("snomed") or "—"])
+        story += [Paragraph("Procedures", S["h2"]), _table(rows, [31 * mm, 55 * mm, 62 * mm, 30 * mm])]
     if vitals:
-        rows = [["Time", "Vital", "Value"]]
+        rows = [["Date and time", "Vital", "Value"]]
         for v in vitals:
-            rows.append([v.get("time") or "—", v["name"].upper(), f"{v['value']} {v.get('unit') or ''}"])
-        story += [Paragraph("Serial vitals", S["h2"]), _table(rows, [20 * mm, 40 * mm, 118 * mm])]
+            rows.append([_when(v.get("at")), v["name"].upper(), f"{v['value']} {v.get('unit') or ''}"])
+        story += [Paragraph("Serial vitals", S["h2"]), _table(rows, [31 * mm, 40 * mm, 107 * mm])]
     crit = [a for a in alerts if a.get("level") in ("critical", "warning")]
     if crit:
         story += [Paragraph("Safety flags reviewed by EMT", S["h2"])]
@@ -175,23 +212,25 @@ def render(inc: dict, entries: list[dict], vitals: list[dict], alerts: list[dict
     head_hash = verify.get("head", "")
     qr_img = None
     if HAS_QR:
-        q = qrcode.QRCode(box_size=3, border=1)
-        q.add_data(f"fieldscribe://verify?incident={inc['id']}&head={head_hash}&key={verify.get('key_id')}")
+        q = qrcode.QRCode(box_size=10, border=4, error_correction=qrcode.constants.ERROR_CORRECT_L)
+        q.add_data(qr_text(inc, entries, vitals, verify))
         q.make(fit=True)
         b = io.BytesIO()
         q.make_image(fill_color="black", back_color="white").save(b, format="PNG")
         b.seek(0)
-        qr_img = Image(b, width=26 * mm, height=26 * mm)
+        qr_img = Image(b, width=58 * mm, height=58 * mm)
     status = "VERIFIED" if verify.get("valid") else f"INTEGRITY FAILURE at block {verify.get('first_bad_seq')}"
     col = "#0e9f8a" if verify.get("valid") else "#c0392b"
     integ = [Paragraph(f"<b>Audit chain:</b> <font color='{col}'><b>{status}</b></font> · {verify.get('blocks')} blocks · "
                        f"{verify.get('algorithm')}", S["small"]),
              Paragraph(f"Ledger head: {head_hash}", S["mono"]),
              Paragraph(f"Device key id: {verify.get('key_id')} · Signed by {inc.get('crew')}"
-                       + (f" · Received by {inc.get('handover_by')} at {inc.get('handover_at')}" if inc.get("handover_by") else ""), S["mono"]),
+                       + (f" · Received by {inc.get('handover_by')} on {_when(inc.get('handover_at'))}" if inc.get("handover_by") else ""), S["mono"]),
+             Paragraph("<b>Scan the code with any phone camera</b> to read this handover without a network or app. Compare the block code "
+                       "with the Audit ledger to check it.", S["small"]),
              Paragraph("Low-confidence and defaulted fields were presented to the EMT for confirmation before signing. "
                        "Reference ranges are demo values; verify against local 108 protocol.", S["small"])]
-    ft = Table([[integ, qr_img or ""]], colWidths=[148 * mm, 30 * mm])
+    ft = Table([[integ, qr_img or ""]], colWidths=[116 * mm, 62 * mm])
     ft.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LINEABOVE", (0, 0), (-1, 0), 0.8, LINE), ("TOPPADDING", (0, 0), (-1, -1), 6)]))
     story += [Spacer(0, 8), KeepTogether(ft)]
     doc.build(story)

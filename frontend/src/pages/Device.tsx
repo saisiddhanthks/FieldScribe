@@ -1,7 +1,7 @@
 import { useState } from 'react'
-import { Wifi, WifiOff, UploadCloud, GitMerge, Cpu, KeyRound, Database, RotateCcw, Loader2, Lock, Server } from 'lucide-react'
+import { Wifi, WifiOff, UploadCloud, GitMerge, Cpu, KeyRound, Database, RotateCcw, Loader2, Lock, Server, Laptop } from 'lucide-react'
 import clsx from 'clsx'
-import { api } from '../lib/api'
+import { api, fmtDT, fmtShort } from '../lib/api'
 import { Empty, Numeric, Panel, Spinner, useFetch, useToast } from '../components/ui'
 
 export default function Device() {
@@ -20,29 +20,30 @@ export default function Device() {
     <div className="max-w-[1600px] mx-auto space-y-4">
       <div>
         <h1 className="font-num text-[34px] font-semibold leading-none">Sync & device</h1>
-        <p className="text-dim mt-1.5">The ambulance keeps working in dead zones. Signed records wait in an outbox and merge with the ED hub when signal returns.</p>
+        <p className="text-dim mt-1.5">The ambulance keeps working in dead zones. Every signature goes into a queue here and sends by itself as soon as the hospital hub can be reached.</p>
       </div>
-      {!s ? <Spinner /> : (
+      {!s ? <Spinner /> : <>
+        <SyncPath s={s} />
         <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-          <Numeric label="Connectivity" value={s.online ? 'Online' : 'Offline'} color={s.online ? '#3ee07f' : '#ffa733'} hint={s.last_sync ? `last sync ${new Date(s.last_sync).toLocaleTimeString('en-GB')}` : 'never synced'} />
-          <Numeric label="Queued" value={s.queued} color={s.queued ? '#ffa733' : '#3ee07f'} hint={`${(s.queued_bytes / 1024).toFixed(1)} KB waiting`} />
-          <Numeric label="Synced" value={s.synced} color="#35d0f0" hint="items accepted by ED hub" />
-          <Numeric label="Conflicts" value={s.conflicts} color={s.conflicts ? '#c08bff' : '#55626b'} hint="resolved, kept for audit" />
+          <Numeric label="Waiting to send" value={s.queued} color={s.queued ? '#ffa733' : '#3ee07f'} hint={s.queued ? `${(s.queued_bytes / 1024).toFixed(1)} KB, signed and safe here` : 'Nothing waiting'} />
+          <Numeric label="Received by the hub" value={s.synced} color="#35d0f0" hint="each one confirmed by a receipt" />
+          <Numeric label="Last sent" size="md" value={s.last_sync ? fmtShort(s.last_sync) : 'Never'} color="#f2f4f5" hint={s.automatic ? 'Sends by itself every few seconds' : 'Automatic sending is off'} />
+          <Numeric label="Clashes settled" value={s.conflicts} color={s.conflicts ? '#c08bff' : '#55626b'} hint="hospital's choice kept, crew's kept in the ledger" />
         </div>
-      )}
+      </>}
       <div className="grid grid-cols-12 gap-4">
         <Panel className="col-span-12 lg:col-span-5" title="Dead-zone drill" sub="Walk judges through an offline run">
           <ol className="space-y-3 text-[14px]">
             <Step n={1} t="Cut the signal" d="Switch the device offline. Capture and signing keep working.">
-              <button className={clsx(s?.online ? 'btn-sec' : 'btn-pri')} onClick={() => act('net', () => api.setOnline(!s?.online), r => r.online ? `Online · ${r.sync?.synced_now ?? 0} synced` : 'Offline · outbox buffering')}>
+              <button className={clsx(s?.online ? 'btn-sec' : 'btn-pri')} onClick={() => act('net', () => api.setOnline(!s?.online), r => r.online ? `Online · ${r.sync?.synced_now ?? 0} sent` : 'Offline · records queue here')}>
                 {s?.online ? <WifiOff size={15} /> : <Wifi size={15} />}{s?.online ? 'Go offline' : 'Restore signal'}
               </button>
             </Step>
-            <Step n={2} t="Create a conflict" d="The ED edits this incident on the hub while the ambulance is offline.">
-              <button className="btn-sec" disabled={!live || busy === 'hub'} onClick={() => act('hub', () => api.hubEdit(live.id), r => `Hub now at v${r.hub_version} for ${live.vehicle}`)}><GitMerge size={15} />Simulate ED edit</button>
+            <Step n={2} t="Hospital redirects the ambulance" d="The hospital changes the destination while the ambulance has no signal.">
+              <button className="btn-sec" disabled={!live || busy === 'hub'} onClick={() => act('hub', () => api.hubEdit(live.id), r => `Hospital chose ${r.destination} for ${live.vehicle}`)}><GitMerge size={15} />Redirect to another hospital</button>
             </Step>
-            <Step n={3} t="Reconnect and sync" d="Clinical entries are append-only so they always merge. Header conflicts follow the hub and are logged.">
-              <button className="btn-pri" disabled={!s?.online || busy === 'sync'} onClick={() => act('sync', api.runSync, r => `${r.synced_now} synced, ${r.conflicts_now} conflict${r.conflicts_now === 1 ? '' : 's'} resolved`)}>
+            <Step n={3} t="Signal returns" d="Queued records send by themselves within seconds and the new destination arrives. This button does it at once.">
+              <button className="btn-pri" disabled={!s?.online || busy === 'sync'} onClick={() => act('sync', async () => { const r: any = await api.runSync(); if (!r.ok) throw new Error(r.error); return r }, r => `${r.synced_now} sent to ${r.where.name}`)}>
                 {busy === 'sync' ? <Loader2 size={15} className="animate-spin" /> : <UploadCloud size={15} />}Sync now
               </button>
             </Step>
@@ -56,7 +57,7 @@ export default function Device() {
                 <tbody>{s.items.map((i: any) => (
                   <tr key={i.id}>
                     <td className="num text-[15px] text-dim">{i.id}</td><td>{i.kind}</td><td className="text-dim">{i.incident_id}</td>
-                    <td className="num text-[15px] text-dim">{i.bytes} B</td><td className="text-dim">{new Date(i.created_at).toLocaleTimeString('en-GB')}</td>
+                    <td className="num text-[15px] text-dim">{i.bytes} B</td><td className="text-dim">{fmtDT(i.created_at)}</td>
                     <td title={i.note || ''}>
                       <span className={clsx('chip', i.status === 'queued' ? 'bg-warn/15 text-warn' : i.status === 'conflict' ? 'bg-co2/15 text-co2' : 'bg-hr/10 text-hr')}>{i.status}</span>
                       {i.note && <div className="text-[11px] text-faint mt-0.5 max-w-[240px]">{i.note}</div>}
@@ -79,15 +80,15 @@ export default function Device() {
             {!sys.database.encrypted && <p className="text-[12px] text-warn mt-2">Not encrypted. Run <span className="font-mono">pip install sqlcipher3-wheels</span> and restart; the existing file is converted automatically.</p>}
             {sys.database.encrypted && <p className="text-[12px] text-faint mt-2">AES-256 at rest. A copied database file is unreadable without the device key in backend/.env.</p>}
           </Panel>
-          <Panel className="col-span-12 md:col-span-6" title={<span className="flex items-center gap-2"><Server size={16} />ED / state hub</span>}
-            sub="Where ambulances sync when signal returns">
+          <Panel className="col-span-12 md:col-span-6" title={<span className="flex items-center gap-2"><Server size={16} />Hospital hub</span>}
+            sub="Where records go">
             <dl className="text-[14px] space-y-1.5">
-              <Row k="Engine" v={sys.hub.engine === 'postgresql' ? <span className="text-hr">PostgreSQL</span> : <span className="text-warn">Simulated (inside this device)</span>} />
+              <Row k="Engine" v={<span className={sys.hub.real ? 'text-hr' : 'text-warn'}>{sys.hub.name}</span>} />
               {sys.hub.url && <Row k="Server" v={<span className="font-mono text-[12px]">{sys.hub.url}</span>} />}
               <Row k="Status" v={sys.hub.ok ? <span className="text-hr">Connected</span> : <span className="text-alarm">{sys.hub.error || 'Unreachable'}</span>} />
               {sys.hub.ok && <Row k="Holds" v={`${sys.hub.incidents} incidents · ${sys.hub.items} items`} />}
             </dl>
-            {sys.hub.engine !== 'postgresql' && <p className="text-[12px] text-faint mt-2">Set FIELDSCRIBE_HUB_URL in backend/.env to sync to a real PostgreSQL hub (see README).</p>}
+            {!sys.hub.real && <p className="text-[13px] text-dim mt-2">To send to a real hospital computer: run <span className="font-mono">python hub_server.py</span> there, paste the two lines it prints into <span className="font-mono">backend/.env</span> here, and restart FieldScribe. Everything already recorded is sent across.</p>}
           </Panel>
           <Panel className="col-span-12 md:col-span-4" title={<span className="flex items-center gap-2"><Cpu size={16} />Speech engine</span>}>
             <dl className="text-[14px] space-y-1.5">
@@ -122,4 +123,19 @@ function Step({ n, t, d, children }: any) {
 }
 function Row({ k, v }: { k: string; v: any }) {
   return <div className="grid grid-cols-[90px_1fr]"><dt className="text-dim">{k}</dt><dd>{v}</dd></div>
+}
+
+/** The answer to "where does it sync?", as a picture. */
+function SyncPath({ s }: { s: any }) {
+  const ok = s.state === 'synced' || s.state === 'waiting'
+  const c = ok ? '#3ee07f' : '#ffa733'
+  const word: Record<string, string> = { synced: 'Everything is sent', waiting: `Sending ${s.queued} item${s.queued === 1 ? '' : 's'}`, offline: 'No signal: queued on this laptop', unreachable: 'Cannot reach the hub: will keep trying' }
+  return (
+    <section className="panel p-4 grid md:grid-cols-[1fr_minmax(160px,220px)_1fr] gap-4 items-center" aria-label="Where records go">
+      <div className="flex items-center gap-3"><Laptop size={28} className="text-spo2 shrink-0" /><div><div className="font-medium">This ambulance laptop</div><div className="text-[13px] text-dim">Signs and encrypts every record. Works with no signal.</div></div></div>
+      <div className="text-center"><div className="h-0.5 rounded-full" style={{ background: ok ? c : `repeating-linear-gradient(90deg, ${c} 0 8px, transparent 8px 16px)` }} /><div className="text-[13.5px] mt-1.5" style={{ color: c }}>{word[s.state]}</div></div>
+      <div className="flex items-center gap-3"><Server size={28} className={clsx('shrink-0', s.where.real ? 'text-hr' : 'text-warn')} /><div className="min-w-0"><div className="font-medium">{s.where.name}</div><div className="text-[13px] text-dim">{s.where.text}</div></div></div>
+      {s.error && <p className="md:col-span-3 text-[13.5px] text-warn" role="alert">{s.error}</p>}
+    </section>
+  )
 }

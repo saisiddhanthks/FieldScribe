@@ -27,6 +27,8 @@ export function explainMicError(e: any): MicProblem {
         + 'Windows is blocking it: Settings → Privacy & security → Microphone → switch on “Microphone access”, “Let apps access your microphone” '
         + 'and “Let desktop apps access your microphone”.',
     }
+  if (name === 'SilentMic')
+    return { code: 'silent', title: 'The microphone is on but no sound is arriving', windows: true, fix: e.message }
   if (name === 'NotFoundError' || name === 'DevicesNotFoundError' || name === 'OverconstrainedError')
     return { code: 'none', title: 'No microphone found', fix: 'Plug in a headset or check the laptop microphone is enabled in Windows Sound settings.' }
   if (name === 'NotReadableError' || name === 'TrackStartError' || name === 'AbortError')
@@ -62,10 +64,29 @@ export class PcmRecorder {
   analyser: AnalyserNode | null = null
   started = 0
 
-  async start(opts: { noiseSuppression?: boolean } = {}) {
-    this.stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: opts.noiseSuppression ?? true, autoGainControl: true, channelCount: 1 },
-    })
+  label = ''
+
+  async start(opts: { noiseSuppression?: boolean; deviceId?: string } = {}) {
+    if (!navigator.mediaDevices?.getUserMedia) throw Object.assign(new Error('no getUserMedia'), { name: 'Insecure' })
+    const base = { echoCancellation: true, noiseSuppression: opts.noiseSuppression ?? true, autoGainControl: true, channelCount: 1 }
+    const want = opts.deviceId ?? micChoice()
+    // Try the chosen microphone, then Windows' default, then plain audio, then every other microphone in turn: a headset that was
+    // unplugged, or a driver that rejects the noise settings, must not stop the crew dictating.
+    const tries: MediaTrackConstraints[] = [...(want ? [{ ...base, deviceId: { exact: want } }] : []), base, {}]
+    let err: any = null
+    const attempt = async (audio: MediaTrackConstraints) => {
+      try { this.stream = await navigator.mediaDevices.getUserMedia({ audio: Object.keys(audio).length ? audio : true }); return true }
+      catch (e: any) { err = err && err.name === 'NotAllowedError' ? err : e; return false }
+    }
+    let ok = false
+    for (const t of tries) { ok = await attempt(t); if (ok || err?.name === 'NotAllowedError' || err?.name === 'SecurityError') break }
+    if (!ok && !['NotAllowedError', 'SecurityError'].includes(err?.name)) {
+      const all = await navigator.mediaDevices.enumerateDevices().catch(() => [])
+      for (const d of all.filter(d => d.kind === 'audioinput' && d.deviceId && !['default', 'communications', want].includes(d.deviceId)))
+        if (await attempt({ deviceId: { exact: d.deviceId } })) { ok = true; break }
+    }
+    if (!ok || !this.stream) throw err || new Error('microphone unavailable')
+    this.label = this.stream.getAudioTracks()[0]?.label || ''
     const AC: typeof AudioContext = (window as any).AudioContext || (window as any).webkitAudioContext
     this.ctx = new AC()
     if (this.ctx.state === 'suspended') await this.ctx.resume()
@@ -174,6 +195,12 @@ export async function recordFor(seconds: number): Promise<RecResult> {
   await new Promise(res => setTimeout(res, seconds * 1000))
   return r.stop()
 }
+
+// ---------------------------------------------------------------- which microphone (per device)
+
+const MC = 'fs_mic'
+export const micChoice = () => { try { return localStorage.getItem(MC) || '' } catch { return '' } }
+export const setMicChoice = (id: string) => { try { id ? localStorage.setItem(MC, id) : localStorage.removeItem(MC) } catch { /* storage blocked */ } window.dispatchEvent(new Event('fs:mic')) }
 
 // ---------------------------------------------------------------- voice lock preference (per device)
 

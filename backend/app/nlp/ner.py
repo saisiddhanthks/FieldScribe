@@ -106,6 +106,8 @@ class Entity:
     evidence: list[str] = field(default_factory=list)
     candidates: list[str] = field(default_factory=list)
     codes: dict[str, Any] = field(default_factory=dict)
+    sentence: str = ""
+    already_logged: bool = False    # the same drug, dose and time is already signed on this incident
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -485,7 +487,8 @@ WORKFLOW = {
 
 def _extract_context(t: str) -> dict:
     ctx: dict[str, Any] = {}
-    m = re.search(r"(\d{1,3})\s*(?:year|yr|yrs|years|y)(?:s)?(?:[- ]old)?|\bage\s*(\d{1,3})|(\d{1,3})\s*yo\b", t)
+    # "ten years back", "for 5 years", "since 20 years" are durations, never the patient's age
+    m = re.search(r"(?<!for )(?<!since )(?<!past )(?<!last )(?<![\d.])(\d{1,3})\s*(?:years?|yrs?|y)(?![a-z])(?:[- ]old)?(?!\s*(?:back|ago|of|since|before|history|now))|\bage[d]?\s*(\d{1,3})|(\d{1,3})\s*yo\b", t)
     if m:
         ctx["age"] = int(next(g for g in m.groups() if g))
     m = re.search(r"\b(\d{1,2})\s*(?:month|months)\s*old\b", t)
@@ -513,7 +516,10 @@ def _extract_context(t: str) -> dict:
     if allergies:
         ctx["allergies"] = sorted(set(allergies))
         ctx["allergies_status"] = "documented"
-    comps = [c for c, al in COMPLAINTS.items() if any(re.search(r"(?<![a-z])" + re.escape(a) + r"(?![a-z])", t) for a in al)]
+    # "h/o stroke", "old MI", "no fits" are past or absent: they must not become today's emergency
+    past = re.compile(r"\b(?:h/?o|history of|known(?: case of)?|k/?c/?o|old|previous|past|prior|no|not|denies|without|allergic to)\s+(?:[a-z/]+\s+){0,2}$")
+    comps = [c for c, al in COMPLAINTS.items()
+             if any(not past.search(t[max(0, m.start() - 40):m.start()]) for a in al for m in re.finditer(r"(?<![a-z])" + re.escape(a) + r"(?![a-z])", t))]
     if comps:
         ctx["chief_complaints"] = comps
     m = re.search(r"\btriage\s*(?:category|code)?\s*(red|yellow|green|black)\b|\b(red|yellow|green|black)\s+(?:category|triage|tag)\b", t)
@@ -642,7 +648,19 @@ def safety_review(entities: list[Entity], ctx: dict, vitals: list[dict], history
         if not e.negated:
             prior = [p for p in seen.get(drug, [])] + [h for h in history if h.get("drug") == drug and not h.get("negated")]
             if prior:
-                flag("warning", "DUPLICATE_DOSE", f"{drug} already recorded {len(prior)}x for this incident - confirm repeat dose is intended")
+                val = lambda p, k: p.get(k) if isinstance(p, dict) else p.fields.get(k, Field()).value      # noqa: E731
+                tm = e.fields.get("time", Field()).value
+                same = [p for p in prior if tm and val(p, "time") == tm and val(p, "dose") == dose]
+                last = prior[-1]
+                was = " ".join(str(x) for x in (f"{val(last, 'dose'):g}" if isinstance(val(last, "dose"), (int, float)) else "", val(last, "unit") or "", f"at {val(last, 'time')}" if val(last, "time") else "") if x)
+                near = e.sentence
+                if same:                       # hearing the same dose twice is not giving it twice
+                    e.already_logged = True
+                    flag("info", "ALREADY_RECORDED", f"{drug} {was} is already in the record, so it will not be added again")
+                elif re.search(r"\b(?:repeat(?:ed)?|again|second dose|another|2nd|3rd|third dose|one more)\b", near):
+                    flag("info", "REPEAT_DOSE", f"{drug} repeat dose (last one: {was or 'time not recorded'})")
+                else:
+                    flag("warning", "DUPLICATE_DOSE", f"{drug} was already given{': ' + was if was else ''}. Is this a second dose?")
             seen.setdefault(drug, []).append(e)
         if e.confidence < 0.75 and not any(f["code"] == "AMBIGUOUS_DRUG" for f in e.flags):
             flag("warning", "LOW_CONFIDENCE", f"{drug}: overall confidence {e.confidence:.0%} - review before signing")
@@ -773,6 +791,9 @@ def extract(text: str, history: list[dict] | None = None, use_model: bool | None
         nxt = next((s for s in all_starts if s > p["start"]), len(t))
         entities.append(_attach_procedure(t, p, nxt))
     entities.sort(key=lambda e: e.start)
+    for e in entities:
+        a, b = _clause_bounds(t, e.start)
+        e.sentence = t[a:b]
     for e in entities:   # "oxygen ... applied/lagaya/haakiddini": oxygen is always inhaled, never topical
         rf = e.fields.get("route") if isinstance(getattr(e, "fields", None), dict) else None
         df = e.fields.get("drug") if isinstance(getattr(e, "fields", None), dict) else None
@@ -796,6 +817,12 @@ def extract(text: str, history: list[dict] | None = None, use_model: bool | None
     if stored.get("chief_complaints"):
         safety_ctx["chief_complaints"] = sorted(set(ctx.get("chief_complaints", [])) | set(stored["chief_complaints"]))
     alerts = safety_review(entities, safety_ctx, vitals, history)
+    for e in entities:
+        if e.kind == "medication" and not e.negated and HX.unclear_giver(t, e.start, e.end):
+            item = {"level": "critical", "code": "WHO_GAVE_IT", "entity_id": e.id,
+                    "message": f"Did your crew give this {e.fields['drug'].value}? It sounds like someone else did. If so, reject it here and note it in Medical history."}
+            e.flags.append(item)
+            alerts.append(item)
     alerts += HX.safety(HX.merge(stored.get("history"), hx), entities, safety_ctx, vitals)
     abcde = _abcde(t)
     return {
@@ -816,7 +843,7 @@ def extract(text: str, history: list[dict] | None = None, use_model: bool | None
             "needs_review": sum(1 for e in entities if e.confidence < 0.75 or any(f["level"] == "critical" for f in e.flags)),
             "mean_confidence": round(sum(e.confidence for e in entities) / len(entities), 3) if entities else None,
         },
-        "engine": {"name": "fieldscribe-hybrid-ner", "version": "2.2", "fuzzy": HAS_FUZZ,
+        "engine": {"name": "fieldscribe-hybrid-ner", "version": "3.0", "fuzzy": HAS_FUZZ,
                    "transformer": _tner.available(), "model_spans": model_spans},
     }
 

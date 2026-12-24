@@ -53,7 +53,7 @@ Step 1 $StepTotal "Copying FieldScribe"
 New-Item -ItemType Directory -Force -Path $Dest | Out-Null
 if ((Resolve-Path $Src).Path.TrimEnd('\') -ne (Resolve-Path $Dest).Path.TrimEnd('\')) {
     $null = robocopy $Src $Dest /E /NFL /NDL /NJH /NJS /NP /R:1 /W:1 `
-        /XD .venv node_modules __pycache__ .pytest_cache .git (Join-Path $Src "backend\data") (Join-Path $Src "backend\models") (Join-Path $Src "backend\maps") `
+        /XD .venv node_modules __pycache__ .pytest_cache .git (Join-Path $Src "backend\data") (Join-Path $Src "backend\models") (Join-Path $Src "backend\maps") (Join-Path $Src "backend\hub_data") `
         /XF .env *.zip
     if ($LASTEXITCODE -ge 8) { throw "Copying files failed (robocopy $LASTEXITCODE)" }
     # bring an existing setup's records, keys and downloaded models across, without overwriting the installed copy

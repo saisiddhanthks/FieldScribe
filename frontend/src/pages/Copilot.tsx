@@ -40,7 +40,7 @@ export default function Copilot() {
   const end = useRef<HTMLDivElement>(null)
   const active = useMemo(() => (incs || []).filter((i: any) => i.status !== 'handed_over'), [incs])
   const inc = (incs || []).find((i: any) => i.id === incId)
-  const { data: detail, reload: reloadDetail } = useFetch(() => incId ? api.incident(incId) : Promise.resolve(null), [incId])
+  const { data: detail, reload: reloadDetail } = useFetch(() => incId ? api.incident(incId) : Promise.resolve(null), [incId], 10000)
 
   useEffect(() => { setMsgs(store[incId || 'none'] || []) }, [incId])
   useEffect(() => { store[incId || 'none'] = msgs; end.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }) }, [msgs])
@@ -104,7 +104,7 @@ export default function Copilot() {
               <div className="w-8 h-8 rounded-md bg-hr/10 text-hr flex items-center justify-center"><Bot size={18} /></div>
               <div className="min-w-0">
                 <div className="panel-t">FieldScribe Copilot</div>
-                <div className="text-[13px] text-dim truncate">{inc ? <span className="flex items-center gap-1.5"><Triage t={inc.triage} /><Status s={inc.status} /> {inc.dispatch_id}</span> : 'No incident selected'}</div>
+                <div className="text-[13px] text-dim truncate">{inc ? <span className="flex items-center gap-1.5"><Triage t={inc.triage} sev={inc.severity} /><Status s={inc.status} /> {inc.dispatch_id}</span> : 'No incident selected'}</div>
               </div>
             </div>
             <div className="flex items-center gap-2">

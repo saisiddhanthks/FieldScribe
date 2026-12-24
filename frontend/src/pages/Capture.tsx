@@ -1,14 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { AnimatePresence, motion } from 'framer-motion'
 import { Mic, Square, Keyboard, PenLine, Check, X, ChevronDown, ShieldCheck, Plus, Sparkles, Ban, Loader2, UserCheck, RefreshCw, History } from 'lucide-react'
 import clsx from 'clsx'
 import { Languages } from 'lucide-react'
 import { ASR_LANGS, asrLang, setAsrLang, type AsrLang } from '../lib/lang'
-import { api, ROUTE_LABEL, VITAL_COLOR, VITAL_LABEL } from '../lib/api'
+import { api, fmtDT, ROUTE_LABEL, VITAL_COLOR, VITAL_LABEL } from '../lib/api'
 import { entrySentence, listenConfirm, readbackOn, speak } from '../lib/speech'
 import { ClockPanel } from '../components/Clinical'
-import { LevelDot, MicProblemCard, VoiceLockStrip, useRecorder } from '../components/Mic'
+import { LevelDot, MicPicker, MicProblemCard, VoiceLockStrip, useRecorder } from '../components/Mic'
 import { setVoiceLock, voiceLock, type VoiceLock } from '../lib/audio'
 import { useAuth } from '../components/Auth'
 import { ConfBar, Empty, FlagLine, Hash, Modal, Numeric, Panel, Status, Triage, useFetch, useToast } from '../components/ui'
@@ -30,11 +30,12 @@ type Ent = any
 export default function Capture() {
   const toast = useToast()
   const { user, authOn } = useAuth()
-  const { data: incs, reload: reloadIncs } = useFetch(api.incidents, [])
+  const [params] = useSearchParams()
+  const { data: incs, reload: reloadIncs } = useFetch(api.incidents, [], 10000)
   const { data: lex } = useFetch(api.lexicon, [])
   const { data: sys } = useFetch(api.system, [])
-  const [incId, setIncId] = useState<string>('')
-  const [mode, setMode] = useState<'voice' | 'text'>('text')
+  const [incId, setIncId] = useState<string>(params.get('incident') || '')
+  const [mode, setMode] = useState<'voice' | 'text'>('voice')
   const [text, setText] = useState('')
   const [asrText, setAsrText] = useState<string | null>(null)
   const [asrMeta, setAsrMeta] = useState<any>(null)
@@ -55,16 +56,19 @@ export default function Capture() {
   // live extraction (debounced)
   useEffect(() => {
     if (!text.trim()) { setEx(null); setEnts([]); return }
+    setResult(null)
+    let stale = false
     if (t0.current == null) t0.current = performance.now()
     const h = setTimeout(async () => {
       try {
         const r: any = await api.extract(text, incId || undefined)
+        if (stale) return
         setEx(r)
-        setEnts(r.entities.map((e: any) => ({ ...e, status: e.negated ? 'withheld' : 'confirmed', original: Object.fromEntries(Object.entries(e.fields).map(([k, v]: any) => [k, v.value])) })))
+        setEnts(r.entities.map((e: any) => ({ ...e, status: e.already_logged ? 'rejected' : e.negated ? 'withheld' : 'confirmed', original: Object.fromEntries(Object.entries(e.fields).map(([k, v]: any) => [k, v.value])) })))
         setAck({})
       } catch (e: any) { toast('err', e.message) }
     }, 350)
-    return () => clearTimeout(h)
+    return () => { stale = true; clearTimeout(h) }
   }, [text, incId])
 
   const alerts = useMemo(() => {
@@ -107,6 +111,9 @@ export default function Capture() {
         entries: ents.map(e => ({ ...e, negated: e.status === 'withheld' })),
         vitals: ex?.vitals || [], patient: ex?.patient || {}, workflow: ex?.workflow || {}, alerts, stats: ex?.stats, asr_meta: asrMeta,
       })
+      // Start clean: leaving the signed words in the box re-checked them against the record they had just joined, which raised
+      // "duplicate dose" for every drug and let the same care be signed twice.
+      setText(''); setEx(null); setEnts([]); setAck({}); setAsrText(null); setAsrMeta(null); t0.current = null
       setResult(r)
       toast('ok', `Signed · block #${r.ledger.seq} appended to the audit chain`)
       speak(`Signed. Block ${r.ledger.seq}.`)
@@ -135,7 +142,7 @@ export default function Capture() {
 
       <div className="grid grid-cols-12 gap-4">
         <div className="col-span-12 xl:col-span-7 space-y-4">
-          <Panel title="Dictation" sub={inc ? <span className="flex items-center gap-2"><Triage t={inc.triage} /><Status s={inc.status} /> {inc.dispatch_id}</span> : 'Open an incident to begin'}
+          <Panel title="Dictation" sub={inc ? <span className="flex items-center gap-2"><Triage t={inc.triage} sev={inc.severity} /><Status s={inc.status} /> {inc.dispatch_id} · {fmtDT(inc.created_at)}</span> : 'Open an incident to begin'}
             actions={
               <div className="flex rounded-md border border-line2 p-0.5">
                 {(['voice', 'text'] as const).map(m => (
@@ -268,7 +275,7 @@ export default function Capture() {
                 <MiniStat l="Withheld" v={ents.filter(e => e.status === 'withheld').length} c="#ff4b4b" />
                 <MiniStat l="Rejected" v={ents.filter(e => e.status === 'rejected').length} c="#8a979f" />
               </div>
-              <button className="btn-pri w-full h-11 justify-center text-[15px]" disabled={!ex || busy || !!phase || !allAck || !incId || !signer} onClick={sign}>
+              <button className="btn-pri w-full h-11 justify-center text-[15px]" data-key="sign" title="Ctrl + Enter" disabled={!ex || busy || !!phase || !allAck || !incId || !signer} onClick={sign}>
                 {busy ? <Loader2 size={16} className="animate-spin" /> : <ShieldCheck size={17} />}Confirm and sign record
               </button>
               {!allAck && <p className="text-[13px] text-alarm">Acknowledge the critical flags above to enable signing.</p>}
@@ -277,7 +284,8 @@ export default function Capture() {
               <AnimatePresence>
                 {result && (
                   <motion.div initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} className="rounded-md border border-hr/40 bg-hr/[.06] p-3">
-                    <div className="flex items-center gap-2 text-hr font-medium"><Check size={16} />Block #{result.ledger.seq} signed · {result.entries} entries</div>
+                    <div className="flex items-center gap-2 text-hr font-medium"><Check size={16} />Block #{result.ledger.seq} signed {fmtDT(result.ledger.ts)}</div>
+                    <div className="text-[13px] mt-1">{result.incident.ledger.find((b: any) => b.seq === result.ledger.seq)?.done}</div>
                     <div className="mt-1.5 space-y-0.5">
                       <div className="text-[12px] text-dim">hash <Hash h={result.ledger.hash} n={24} /></div>
                       <div className="text-[12px] text-dim">prev <Hash h={result.ledger.prev_hash} n={24} /></div>
@@ -285,7 +293,7 @@ export default function Capture() {
                     <div className="flex gap-2 mt-2.5">
                       <Link to={`/incidents/${incId}`} className="btn-sec h-8">Open incident</Link>
                       <a href={api.pdfUrl(incId)} className="btn-sec h-8">Handover PDF</a>
-                      <button className="btn-ghost h-8" onClick={reset}>New dictation</button>
+                      <button className="btn-ghost h-8" onClick={reset}>Dismiss</button>
                     </div>
                   </motion.div>
                 )}
@@ -368,6 +376,7 @@ function EntityCard({ e, lex, onField, onStatus }: { e: Ent; lex: any; onField: 
       <div className="flex flex-wrap items-center gap-2 px-3 pt-2.5">
         <span className={clsx('chip', isMed ? 'bg-hr/10 text-hr' : 'bg-spo2/10 text-spo2')}>{isMed ? 'Medication' : 'Procedure'}</span>
         {e.status === 'withheld' && <span className="chip bg-alarm/15 text-alarm"><Ban size={12} />Withheld</span>}
+        {e.already_logged && <span className="chip bg-raise text-dim">Already in the record</span>}
         {e.edited && <span className="chip bg-co2/15 text-co2"><PenLine size={12} />Edited</span>}
         <span className="text-[13px] text-faint">heard “{e.text}”</span>
         <div className="ml-auto flex items-center gap-2">
@@ -464,7 +473,7 @@ function Recorder({ asr, onText }: { asr: any; onText: (t: string, meta: any) =>
     const res = await r.stop()
     if (!res) return
     if (res.seconds < 0.4) return toast('info', 'Too short. Hold the button a little longer.')
-    if (res.peak < 0.01) return toast('err', 'Silence recorded. Check the microphone is not muted (Settings → Microphone).')
+    if (res.peak < 0.004) return toast('err', 'Only silence was recorded. Check the microphone is not muted, or pick another one from the list.')
     setBusy(true)
     try {
       const out: any = await api.asr(res.wav, asrLang(), lockOn ? { on: true, speakers: vl.partners, strictness: vl.strictness } : undefined)
@@ -482,15 +491,22 @@ function Recorder({ asr, onText }: { asr: any; onText: (t: string, meta: any) =>
       </div>
       <div className="flex flex-wrap items-center gap-3 mt-2.5">
         {!r.on ? (
-          <button className="btn-pri" onClick={start} disabled={busy}><Mic size={16} />Start dictation</button>
+          <button className="btn-pri" data-key="record" title="Alt + R" onClick={start} disabled={busy}><Mic size={16} />Start dictation</button>
         ) : (
-          <button className="btn-danger" onClick={stop}><Square size={14} />Stop · <span className="num">{String(Math.floor(r.secs / 60)).padStart(2, '0')}:{String(r.secs % 60).padStart(2, '0')}</span></button>
+          <button className="btn-danger" data-key="record" title="Alt + R" onClick={stop}><Square size={14} />Stop · <span className="num">{String(Math.floor(r.secs / 60)).padStart(2, '0')}:{String(r.secs % 60).padStart(2, '0')}</span></button>
         )}
         {r.on && <LevelDot level={r.level} />}
+        {r.on && r.label && <span className="text-[13px] text-dim truncate max-w-[240px]">{r.label}</span>}
+        {!r.on && <MicPicker disabled={busy} />}
         <span className={clsx('text-[13px]', asr?.available ? 'text-dim' : 'text-warn')}>
           {asr?.available ? `Offline speech · Whisper ${asr.model} ${asr.compute_type}${asr.loaded ? '' : ' (loads on first use)'}` : 'Offline ASR not installed on this server: pip install faster-whisper. Typing still works.'}
         </span>
       </div>
+      {r.on && r.silent && (
+        <div className="mt-2.5 rounded-md border border-warn/50 bg-warn/10 px-3 py-2 text-[14px]" role="alert">
+          <b className="text-warn">No sound from this microphone.</b> <span className="text-dim">Check it is not muted. If you have another one, press Stop and pick it from the list.</span>
+        </div>
+      )}
       {r.problem && <div className="mt-2.5"><MicProblemCard problem={r.problem} onRetry={start} /></div>}
       {vs?.available && (
         <div className="mt-2.5 rounded-md border border-line2 px-3 py-2 flex flex-wrap items-center gap-x-3 gap-y-2 text-[13px]">
@@ -527,9 +543,10 @@ function Recorder({ asr, onText }: { asr: any; onText: (t: string, meta: any) =>
 // ----------------------------------------------------------------- new incident
 
 function NewIncident({ open, onClose, onCreated }: any) {
+  const { user } = useAuth()
   const { data: ref } = useFetch(api.reference, [])
   const toast = useToast()
-  const [f, setF] = useState<any>({ place: 'Richmond Circle', lat: 12.9634, lng: 77.5960, vehicle: 'KA-01-G-2108', crew: 'EMT-07 R. Kumar', destination: 'Victoria Hospital', eta_min: 12 })
+  const [f, setF] = useState<any>({ place: 'Richmond Circle', lat: 12.9634, lng: 77.5960, vehicle: 'KA-01-G-2108', crew: user?.role === 'emt' ? user.name : 'EMT-07 R. Kumar', destination: 'Victoria Hospital', eta_min: 12 })
   const set = (k: string, v: any) => setF((x: any) => ({ ...x, [k]: v }))
   const go = async () => {
     try { onCreated(await api.createIncident(f)) } catch (e: any) { toast('err', e.message) }
@@ -542,7 +559,7 @@ function NewIncident({ open, onClose, onCreated }: any) {
         <label className="text-[13px] text-dim">Longitude<input className="input mt-1 num" value={f.lng} onChange={e => set('lng', Number(e.target.value))} /></label>
         <label className="text-[13px] text-dim">Vehicle<input className="input mt-1" value={f.vehicle} onChange={e => set('vehicle', e.target.value)} /></label>
         <label className="text-[13px] text-dim">Crew
-          <select className="input mt-1" value={f.crew} onChange={e => set('crew', e.target.value)}>{(ref?.crew || [f.crew]).map((c: string) => <option key={c}>{c}</option>)}</select>
+          <select className="input mt-1" value={f.crew} disabled={user?.role === 'emt'} onChange={e => set('crew', e.target.value)}>{(ref?.crew || [f.crew]).map((c: string) => <option key={c}>{c}</option>)}</select>
         </label>
         <label className="text-[13px] text-dim">Destination
           <select className="input mt-1" value={f.destination} onChange={e => set('destination', e.target.value)}>{(ref?.hospitals || []).map((h: any) => <option key={h.id}>{h.name}</option>)}</select>

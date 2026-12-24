@@ -134,12 +134,11 @@ def checks(dist: Path) -> dict:
 
     from . import hub
     h = hub.status()
-    if h["engine"] == "postgresql":
-        out.append(_item("hub", "ED / state hub", "ok" if h.get("ok") else "fail",
-                         "PostgreSQL connected" if h.get("ok") else (h.get("error") or "Unreachable")[:160],
-                         None if h.get("ok") else "Check PostgreSQL is running and FIELDSCRIBE_HUB_URL in backend\\.env", "Sync"))
+    if h["real"]:
+        out.append(_item("hub", "Hospital hub", "ok" if h.get("ok") else "fail", h["text"] if h.get("ok") else (h.get("error") or "Unreachable")[:160],
+                         None if h.get("ok") else "Check the hospital hub is running and FIELDSCRIBE_HUB_URL / FIELDSCRIBE_HUB_TOKEN in backend\\.env", "Sync"))
     else:
-        out.append(_item("hub", "ED / state hub", "ok", "Built-in simulated hub (set FIELDSCRIBE_HUB_URL for PostgreSQL)", None, "Sync"))
+        out.append(_item("hub", "Hospital hub", "warn", h["text"], "On the hospital's computer run: python hub_server.py, then follow the two lines it prints", "Sync"))
 
     score = sum(1 for i in out if i["status"] == "ok")
     return {"items": out, "ok": score, "total": len(out),

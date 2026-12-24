@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import { AnimatePresence, motion } from 'framer-motion'
 import { Search, CornerDownLeft, Plus, Wifi, WifiOff, Lock, LogOut, Volume2, RefreshCw, Keyboard, Compass, Download, Ambulance } from 'lucide-react'
 import clsx from 'clsx'
-import { api, TRIAGE_COLOR } from '../lib/api'
+import { api, STATUS_LABEL, TRIAGE_COLOR } from '../lib/api'
 import { NAV, labelOf, hintOf, visible } from '../lib/nav'
 import { readbackOn, setReadback, speak } from '../lib/speech'
 import { useAuth } from './Auth'
@@ -18,10 +18,15 @@ export const useCommandUI = () => useContext(UI)
 export const installApp = () => (window as any).__fsInstall?.()
 export const canInstall = () => !!(window as any).__fsInstallReady
 
+/** Only real text boxes pause the shortcuts. A ticked checkbox or a used dropdown keeps the focus, and used to kill every shortcut. */
 function typing(e: KeyboardEvent) {
   const t = e.target as HTMLElement | null
-  return !!t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)
+  if (!t) return false
+  if (t.tagName === 'INPUT') return !['checkbox', 'radio', 'button', 'submit', 'range', 'file'].includes((t as HTMLInputElement).type)
+  return t.tagName === 'TEXTAREA' || t.isContentEditable
 }
+/** The letter on the key, whatever Caps Lock or a Hindi/Kannada keyboard layout turns it into. */
+const letter = (e: KeyboardEvent) => /^Key[A-Z]$/.test(e.code) ? e.code.slice(3).toLowerCase() : e.key.toLowerCase()
 
 export function CommandHost({ children }: { children: ReactNode }) {
   const [palette, setPalette] = useState(false)
@@ -30,6 +35,7 @@ export function CommandHost({ children }: { children: ReactNode }) {
   const nav = useNavigate()
   const { can, user, authOn } = useAuth()
   const gPending = useRef(0)
+  const [go, setGo] = useState(false)
 
   // first sign-in on this device for this user → show the tour once
   useEffect(() => {
@@ -40,19 +46,25 @@ export function CommandHost({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); setPalette(p => !p); return }
-      if (e.key === 'Escape') { setHelp(false) }
-      if (typing(e) || e.ctrlKey || e.metaKey || e.altKey) return
+      if (['Shift', 'CapsLock', 'Control', 'Alt', 'Meta'].includes(e.key)) return
+      const k = letter(e)
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && k === 'k') { e.preventDefault(); setPalette(p => !p); return }
+      // these three work even while typing: a crew member's hands are usually in the dictation box
+      const act = e.altKey && !e.ctrlKey && k === 'r' ? 'record' : (e.ctrlKey || e.metaKey) && e.key === 'Enter' ? 'sign' : null
+      if (act) { const b = document.querySelector<HTMLButtonElement>(`[data-key="${act}"]`); if (b && !b.disabled) { e.preventDefault(); b.click() } return }
+      if (e.altKey && !e.ctrlKey && k === 'n' && can('capture')) { e.preventDefault(); nav('/capture'); return }
+      if (e.key === 'Escape') { setHelp(false); if (typing(e)) (e.target as HTMLElement).blur() }
+      if (typing(e) || e.ctrlKey || e.metaKey || e.altKey || document.querySelector('[role="dialog"][aria-modal]')) return
       if (e.key === '/') { e.preventDefault(); setPalette(true); return }
       if (e.key === '?') { e.preventDefault(); setHelp(h => !h); return }
-      if (e.key === 'g') { gPending.current = Date.now(); return }
-      if (gPending.current && Date.now() - gPending.current < 1200) {
-        gPending.current = 0
-        const item = NAV.find(n => n.key === e.key.toLowerCase() && visible(n, user?.role, can, authOn))
+      if (k === 'g' && !gPending.current) { e.preventDefault(); gPending.current = Date.now(); setGo(true); setTimeout(() => { gPending.current = 0; setGo(false) }, 2500); return }
+      if (gPending.current) {
+        gPending.current = 0; setGo(false)
+        const item = NAV.find(n => n.key === k && visible(n, user?.role, can, authOn))
         if (item) { e.preventDefault(); nav(item.to) }
         return
       }
-      if (e.key === 'n' && can('capture')) { e.preventDefault(); nav('/capture') }
+      if (k === 'n' && can('capture')) { e.preventDefault(); nav('/capture') }
     }
     window.addEventListener('keydown', h)
     return () => window.removeEventListener('keydown', h)
@@ -62,6 +74,12 @@ export function CommandHost({ children }: { children: ReactNode }) {
   return (
     <UI.Provider value={ctx}>
       {children}
+      {go && (
+        <div className="fixed z-[75] bottom-6 left-1/2 -translate-x-1/2 panel px-4 py-2.5 text-[13.5px] shadow-2xl flex flex-wrap gap-x-4 gap-y-1.5 max-w-[90vw]" role="status">
+          <span className="text-dim">Go to</span>
+          {NAV.filter(n => visible(n, user?.role, can, authOn)).map(n => <span key={n.to + n.key} className="flex items-center gap-1.5"><kbd className="kbd">{n.key.toUpperCase()}</kbd>{labelOf(n, user?.role)}</span>)}
+        </div>
+      )}
       <Palette open={palette} onClose={() => setPalette(false)} onHelp={() => setHelp(true)} onTour={() => setTour(true)} />
       <Shortcuts open={help} onClose={() => setHelp(false)} />
       <Tour open={tour} onClose={() => setTour(false)} />
@@ -119,9 +137,9 @@ function Palette({ open, onClose, onHelp, onTour }: { open: boolean; onClose: ()
     for (const i of incs) {
       const p = i.patient || {}
       out.push({
-        id: 'i' + i.id, group: 'Incidents', icon: Ambulance, color: TRIAGE_COLOR[i.triage || 'UNTRIAGED'],
+        id: 'i' + i.id, group: 'Incidents', icon: Ambulance, color: TRIAGE_COLOR[i.severity?.shown || 'UNTRIAGED'],
         label: `${i.dispatch_id || i.id} · ${i.complaint || 'No complaint yet'}`,
-        hint: [p.age && `${p.age}${p.sex ? p.sex[0].toUpperCase() : ''}`, i.vehicle, i.place, i.status].filter(Boolean).join(' · '),
+        hint: [p.age && `${p.age}${p.sex ? p.sex[0].toUpperCase() : ''}`, i.vehicle, i.place, STATUS_LABEL[i.status]].filter(Boolean).join(' · '),
         run: go(`/incidents/${i.id}`),
       })
     }
@@ -200,7 +218,7 @@ function Shortcuts({ open, onClose }: { open: boolean; onClose: () => void }) {
   const rows: [string[], string][] = [
     [['Ctrl', 'K', 'or', '/'], 'Open the command bar'],
     [['?'], 'Show or hide this list'],
-    ...(can('capture') ? [[['N'], 'New incident (Capture)'] as [string[], string]] : []),
+    ...(can('capture') ? [[['N'], 'New incident (Capture)'], [['Alt', 'N'], 'New incident, even while typing'], [['Alt', 'R'], 'Start or stop dictation'], [['Ctrl', 'Enter'], 'Sign the record']] as [string[], string][] : []),
     ...NAV.filter(n => visible(n, user?.role, can, authOn)).map(n => [['G', 'then', n.key.toUpperCase()], labelOf(n, user?.role)] as [string[], string]),
     [['Esc'], 'Close any window'],
   ]
@@ -211,7 +229,7 @@ function Shortcuts({ open, onClose }: { open: boolean; onClose: () => void }) {
           initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.12 }}>
           <div role="dialog" aria-label="Keyboard shortcuts" onMouseDown={e => e.stopPropagation()} className="w-full max-w-[460px] rounded-xl border border-line2 bg-panel p-5">
             <h2 className="font-num text-[24px] font-semibold">Keyboard shortcuts</h2>
-            <p className="text-[13px] text-dim mb-3">Work without the mouse. Shortcuts pause while you type in a field.</p>
+            <p className="text-[13px] text-dim mb-3">Work without the mouse. Letter shortcuts pause while you type in a text box; press Esc to leave it.</p>
             <div className="divide-y divide-line">
               {rows.map(([k, v]) => (
                 <div key={v} className="flex items-center justify-between h-9 text-[14px]">

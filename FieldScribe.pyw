@@ -158,7 +158,10 @@ def open_window(grant: bool = True) -> subprocess.Popen | None:
         grant_microphone(profile)          # only while the profile is closed, or the browser would overwrite it
     return subprocess.Popen([b, f"--app={URL}", f"--user-data-dir={profile}", "--window-size=1440,900",
                              "--no-first-run", "--no-default-browser-check", "--disable-features=Translate",
-                             "--autoplay-policy=no-user-gesture-required"],
+                             "--autoplay-policy=no-user-gesture-required",
+                             # FieldScribe's own window (its own profile, showing only this laptop's 127.0.0.1) never needs the
+                             # permission pop-up that crews were dismissing by accident
+                             "--auto-accept-camera-and-microphone-capture"],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 

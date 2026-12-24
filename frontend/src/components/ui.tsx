@@ -10,15 +10,21 @@ export function useFetch<T = any>(fn: () => Promise<T>, deps: any[] = [], interv
   const [loading, setLoading] = useState(true)
   const fnRef = useRef(fn)
   fnRef.current = fn
+  const turn = useRef(0)
   const load = useCallback(async () => {
+    const mine = ++turn.current             // a slow old answer must never overwrite a newer one
     try {
       const d = await fnRef.current()
-      setData(d); setError(null)
-    } catch (e: any) { setError(e.message) } finally { setLoading(false) }
+      if (mine === turn.current) { setData(d); setError(null) }
+    } catch (e: any) { if (mine === turn.current) setError(e.message) } finally { if (mine === turn.current) setLoading(false) }
   }, [])
   useEffect(() => {
     setLoading(true); load()
-    if (intervalMs) { const t = setInterval(load, intervalMs); return () => clearInterval(t) }
+    if (!intervalMs) return
+    // live screens reload the moment anything changes on the device (see LiveUpdates in Shell), not only on their timer
+    const t = setInterval(load, intervalMs)
+    window.addEventListener('fs:refresh', load)
+    return () => { clearInterval(t); window.removeEventListener('fs:refresh', load) }
   }, deps) // eslint-disable-line
   return { data, error, loading, reload: load, setData }
 }
@@ -61,13 +67,18 @@ export function Numeric({ label, value, unit, color = '#e4ebee', hint, alarm, si
   )
 }
 
-export function Triage({ t }: { t?: string | null }) {
-  const k = (t || 'UNTRIAGED').toUpperCase()
+const LEVEL: Record<string, string> = { RED: 'Critical', YELLOW: 'Serious', GREEN: 'Stable', BLACK: 'Expectant' }
+/** Colour and word together, so seriousness never depends on seeing colour. With `sev`, an untagged patient shows the level
+ *  suggested by the vitals, and a patient who looks worse than the tag is marked. */
+export function Triage({ t, sev }: { t?: string | null; sev?: any }) {
+  const k = (sev?.shown || t || 'UNTRIAGED').toUpperCase()
   const c = TRIAGE_COLOR[k] || '#55626b'
   return (
-    <span className="chip border" style={{ color: c, borderColor: c + '66', background: c + '14' }}>
+    <span className="chip border whitespace-nowrap" style={{ color: c, borderColor: c + '66', background: c + '14' }}>
       <span className="w-1.5 h-1.5 rounded-full" style={{ background: c }} />
-      {k === 'UNTRIAGED' ? 'Untriaged' : k[0] + k.slice(1).toLowerCase()}
+      {k === 'UNTRIAGED' ? 'Not assessed' : `${k[0] + k.slice(1).toLowerCase()} · ${LEVEL[k] || ''}`}
+      {sev?.shown && !sev.current && <span className="opacity-75">(suggested)</span>}
+      {sev?.worse && !sev.closed && <span title={sev.reasons?.join('; ')}>▲ looks {String(sev.suggested).toLowerCase()}</span>}
     </span>
   )
 }
