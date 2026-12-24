@@ -82,9 +82,9 @@
       if (m.step !== 'speech') bar.style.width = Math.max(4, m.part * 100) + '%'
       else if (note) note.textContent = `Preparing speech recognition: ${Math.round(m.part * 100)}%. You can already use the rest.`
     }
-    if (m.t === 'ready') { clearTimeout(slow); bar.style.width = '100%'; up(); boot.style.opacity = 0; setTimeout(() => boot.remove(), 260); note = alertBar('Preparing speech recognition. You can already use the rest.', 0); window.__fsReady = true }
+    if (m.t === 'ready') { clearTimeout(slow); bar.style.width = '100%'; up(); boot.style.opacity = 0; setTimeout(() => boot.remove(), 260); note = alertBar('Preparing speech recognition. The first time, this can take a few minutes. You can already use the rest.', 0); window.__fsReady = true }
     if (m.t === 'speech') { note?.remove(); note = null; window.__fsSpeech = true }
-    if (m.t === 'warn') { note?.remove(); note = null; alertBar(m.m, 9000) }
+    if (m.t === 'warn') { note?.remove(); note = null; alertBar(m.m, 12000) }
     if (m.t === 'fail') { clearTimeout(slow); msg.textContent = 'FieldScribe could not start. Close the app and open it again. If this keeps happening, update Android System WebView or iOS. Details: ' + m.m }
   }
   worker.onerror = e => { msg.textContent = 'FieldScribe could not start on this phone: ' + (e.message || 'the system browser is too old. Update Android System WebView or iOS.') }

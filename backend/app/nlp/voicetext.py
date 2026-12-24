@@ -202,7 +202,7 @@ def repair(text: str) -> tuple[str, list[dict]]:
     sub(D + r"i am\b", r"\1im", "route")
     sub(D + r"(?:i've|i have)\b", r"\1iv", "route")
     sub(D + r"via\s+(?=\d{1,2}:\d{2})", r"\1iv at ", "route")
-    sub(D + r"(?:every|avi|ivy|ivia|av|of e|of v|of ivy|avail)(?=\s*(?:[.,;]|$|at\b|slowly|given|stat|started))", r"\1iv", "route")
+    sub(D + r"(?:every|avi|ivy|ivi|ivia|av|of e|of v|of ivy|avail)(?=\s*(?:[.,;]|$|at\b|slowly|given|stat|started))", r"\1iv", "route")
     # vitals the recogniser spells oddly
     sub(r"\bs\s?p\s?d?\s?[o0]?\s?[.-]?\s?[o0]?2\s?(\d{2}|100)\b(?!\s*" + _U + ")", lambda m: f"spo2 {m[1]}" if int(m[1]) >= 50 else None, "vital")
     sub(r"\bspeed\s*(?:o|0|oh|odd)?\s*(?:to|2|two|-)?\s*(\d{2}|100)\s*(?:%|percent)", r"spo2 \1 percent", "vital")

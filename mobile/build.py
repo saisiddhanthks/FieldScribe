@@ -60,11 +60,12 @@ with zipfile.ZipFile(out / "py" / "app.zip", "w", zipfile.ZIP_DEFLATED) as z:
 
 # --- models
 model = (ROOT / "backend" / "models" / "medasr" / "model.int8.onnx").read_bytes()
-parts = []
+parts, shas = [], {}
 for i in range(0, len(model), PART):
     n = f"medasr.{i // PART}.bin"
     (out / "models" / n).write_bytes(model[i:i + PART])
     parts.append(n)
+    shas[n] = hashlib.sha256(model[i:i + PART]).hexdigest()
 shutil.copy(ROOT / "backend" / "app" / "assets" / "gtcrn_simple.onnx", out / "models")
 shutil.copy(ROOT / "mobile" / "NOTICES.txt", out / "NOTICES.txt")
 
@@ -76,7 +77,7 @@ for f in ("ort-wasm-simd-threaded.mjs", "ort-wasm-simd-threaded.wasm"):
 
 # --- shell
 w = (ROOT / "mobile" / "shell" / "worker.js").read_text()
-w = w.replace("let py, call,", f"const PACKAGES = {json.dumps(WANT)}\nconst MODEL_PARTS = {json.dumps(parts)}\nlet py, call,", 1)
+w = w.replace("let py, call,", f"const PACKAGES = {json.dumps(WANT)}\nconst MODEL_PARTS = {json.dumps(parts)}\nconst MODEL_SHA = {json.dumps(shas)}\nlet py, call,", 1)
 (out / "worker.js").write_text(w)
 shutil.copy(ROOT / "mobile" / "shell" / "phone.js", out / "phone.js")
 h = (out / "index.html").read_text()

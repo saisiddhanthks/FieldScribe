@@ -13,10 +13,27 @@ ort.env.wasm.numThreads = 1
 ort.env.wasm.wasmPaths = new URL('./ort/', import.meta.url).href
 ort.env.logLevel = 'error'
 
-async function session(parts, note) {
+// A speech model part: inside the app if it was packaged, otherwise downloaded once, checked, and kept on the phone.
+const REMOTE = 'https://raw.githubusercontent.com/saisiddhanthks/FieldScribe/gh-pages/models/'
+const hex = b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('')
+async function part(p) {
+  const local = await fetch(new URL('./models/' + p, import.meta.url)).catch(() => null)
+  if (local?.ok) return new Uint8Array(await local.arrayBuffer())
+  const store = await caches.open('fieldscribe-models')
+  const kept = await store.match(REMOTE + p)
+  if (kept) return new Uint8Array(await kept.arrayBuffer())
+  const r = await fetch(REMOTE + p).catch(() => null)
+  if (!r?.ok) throw new Error('Connect to the internet once so the speech model can download (150 MB). Typing works meanwhile.')
+  const b = await r.arrayBuffer()
+  if (hex(await crypto.subtle.digest('SHA-256', b)) !== MODEL_SHA[p]) throw new Error('the download was damaged. Open the app again to retry.')
+  await store.put(REMOTE + p, new Response(b.slice(0)))
+  return new Uint8Array(b)
+}
+
+async function session(parts, note, load = get) {
   const bufs = []
   let done = 0
-  for (const p of parts) { bufs.push(await get(p)); say(note, ++done / parts.length) }
+  for (const p of parts) { bufs.push(await load(p)); say(note, ++done / parts.length) }
   let all = bufs[0]
   if (bufs.length > 1) {
     all = new Uint8Array(bufs.reduce((a, b) => a + b.length, 0))
@@ -25,7 +42,7 @@ async function session(parts, note) {
   }
   return ort.InferenceSession.create(all, { executionProviders: ['wasm'], graphOptimizationLevel: 'all' })
 }
-const speech = () => medasr ||= session(MODEL_PARTS.map(p => new URL('./models/' + p, import.meta.url)), 'speech').then(s => { postMessage({ t: 'speech' }); return s }).catch(e => { medasr = null; throw e })
+const speech = () => medasr ||= session(MODEL_PARTS, 'speech', part).then(s => { postMessage({ t: 'speech' }); return s }).catch(e => { medasr = null; throw e })
 const filter = () => gtcrn ||= session([new URL('./models/gtcrn_simple.onnx', import.meta.url)], 'filter').catch(e => { gtcrn = null; throw e })
 
 self.runMedasr = async (x, T) => {

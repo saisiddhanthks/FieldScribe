@@ -9,8 +9,8 @@ An EMT dictates on scene ("gave ecosprin 300 mg chewed at 10:42, RL 500 ml iv…
 
 | Device | Download | How |
 |---|---|---|
-| **Windows laptop** | [Source code (zip)](https://github.com/saisiddhanthks/FieldScribe/archive/refs/tags/v4.0.zip) | Extract, run `Install FieldScribe.bat` |
-| **Android phone** (10 or later) | [FieldScribe-Android.apk](https://github.com/saisiddhanthks/FieldScribe/releases/download/v4.0/FieldScribe-Android.apk) (180 MB) | Open the file, allow the install. Works offline from the first start |
+| **Windows laptop** | [Source code (zip)](https://github.com/saisiddhanthks/FieldScribe/archive/refs/heads/main.zip) | Extract, run `Install FieldScribe.bat` |
+| **Android phone** (10 or later) | [FieldScribe-Android.apk](https://saisiddhanthks.github.io/FieldScribe/FieldScribe-Android.apk) (25 MB) | Open the file and allow the install. On first launch it downloads the speech model once (150 MB, use Wi-Fi). After that it works offline |
 | **iPhone / iPad** (iOS 18.6 or later) | [saisiddhanthks.github.io/FieldScribe](https://saisiddhanthks.github.io/FieldScribe/) | Open in **Safari** on Wi-Fi (about 200 MB), then **Share → Add to Home Screen**. After that it works offline |
 | **Server** | this repository | `docker compose up --build` |
 
@@ -379,7 +379,7 @@ cd backend && python -m pytest -q
 | Noise | GTCRN noise filter (48k parameters), VoxLock voice isolation, and a chooser that keeps the reading the recogniser is surest of |
 | ASR | MedASR 105M CTC int8 on onnxruntime, prefix beam search with a formulary trie in numpy; Whisper small for Hindi and Kannada |
 | Tokeniser | Spoken numbers, clock times, spelled letters, units, routes; phonetic medicine matching with dose plausibility; unexplained doses are always shown |
-| Phone apps | The same FastAPI backend on Pyodide (WebAssembly), MedASR on onnxruntime-web, storage in IndexedDB; Android WebView package and installable web app |
+| Phone apps | The same FastAPI backend on Pyodide (WebAssembly), MedASR on onnxruntime-web, storage in IndexedDB; Android WebView package and installable web app (`gh-pages` branch) |
 | NER | Rule + lexicon + fuzzy engine (55 drugs / 210+ aliases incl. Indian brands, 16 procedures, code-mixed verbs) merged with a fine-tuned **DistilBERT** token classifier (BIO: DRUG, DOSE, UNIT, ROUTE, TIME, PROC, NEG); per-field confidence + evidence trail |
 | Safety | Demo reference ranges, ×10 unit errors, allergy conflicts, duplicates across the incident, high-alert/controlled, paediatric, ambiguous brands never auto-resolved |
 | Records | FastAPI + SQLite, FHIR R4 (MedicationAdministration, Procedure, Observation, AllergyIntolerance, Encounter, Provenance) |
