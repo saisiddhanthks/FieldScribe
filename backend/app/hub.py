@@ -274,6 +274,9 @@ def where() -> dict:
     if e == "postgresql":
         return {"engine": e, "name": "Hospital database", "address": masked(url()), "real": True,
                 "text": "Records go to the hospital's PostgreSQL database."}
+    if os.environ.get("FIELDSCRIBE_PHONE"):
+        return {"engine": e, "name": "Demo hub on this phone", "address": LOCAL_NAME, "real": False,
+                "text": "The phone app does not send records to a hospital computer yet. They stay on this phone: hand over with the PDF or QR code."}
     return {"engine": e, "name": "Demo hub on this laptop", "address": LOCAL_NAME, "real": False,
             "text": "No hospital computer is connected, so records go to a separate demo hub file on this same laptop. "
                     "They have not left this device."}

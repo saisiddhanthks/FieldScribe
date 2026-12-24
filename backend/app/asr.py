@@ -47,10 +47,26 @@ PROMPTS = {
 LANGS = {"en": "English", "hi": "Hindi + English", "kn": "Kannada + English", "auto": "Detect automatically"}
 
 
+def clinical() -> bool:
+    """MedASR (medasr.py) is installed: English dictation uses it, through noise filtering and voice isolation (hearing.py)."""
+    from . import medasr
+    return medasr.available()
+
+
+def ready(language: str = "en") -> bool:
+    return AVAILABLE or (language == "en" and clinical())
+
+
 def status() -> dict:
+    from . import denoise, isolate
+    if clinical():
+        return {"available": True, "loaded": True, "model": "MedASR 105M", "compute_type": "int8", "device": "cpu", "beam": 10, "threads": THREADS, "error": None,
+                "engine": "MedASR (clinical, onnxruntime)", "other_languages": os.path.basename(str(MODEL_NAME).rstrip("/\\")) if AVAILABLE else None,
+                "noise_filter": denoise.available(), "voice_isolation": isolate.available()}
     return {"available": AVAILABLE, "loaded": _model is not None, "model": os.path.basename(str(MODEL_NAME).rstrip("/\\")) or MODEL_NAME,
             "compute_type": COMPUTE, "device": DEVICE, "beam": BEAM, "threads": THREADS, "error": _error,
-            "engine": "faster-whisper (CTranslate2)" if AVAILABLE else None}
+            "engine": "faster-whisper (CTranslate2)" if AVAILABLE else None, "other_languages": None,
+            "noise_filter": denoise.available(), "voice_isolation": isolate.available()}
 
 
 def _load():
@@ -89,17 +105,26 @@ def decode_audio(path: str, sr: int = 16000):
 
 def transcribe(data: bytes, suffix: str = ".webm", language: str | None = "en") -> dict:
     """Bytes of any browser recording -> transcript."""
-    if not AVAILABLE:
+    if not ready(language or "auto"):
         raise RuntimeError("faster-whisper is not installed. Run: pip install faster-whisper  (see README > Offline ASR)")
     from .voiceid import decode
     return transcribe_audio(decode(data, suffix), language)
 
 
-def transcribe_audio(audio, language: str | None = "en") -> dict:
-    """16 kHz mono float32 -> transcript, segments and timing."""
+def transcribe_audio(audio, language: str | None = "en", noise: str = "auto", sample=None) -> dict:
+    """16 kHz mono float32 -> transcript, segments and timing. English goes to MedASR when it is installed, other languages to Whisper."""
+    t0 = time.perf_counter()
+    if language == "en" and clinical():
+        from . import hearing
+        r = hearing.listen(audio, noise, sample)
+        dur, el = audio.size / 16000, time.perf_counter() - t0
+        return {"text": r["text"], "segments": [], "language": "en", "language_probability": 1.0, "audio_seconds": round(dur, 2), "elapsed_seconds": round(el, 2),
+                "rtf": round(el / dur, 3) if dur else None, "model": "MedASR 105M", "compute_type": "int8", "confidence": r["confidence"],
+                "unsure": r["unsure"], "noise": r["noise"]}
     if not AVAILABLE:
         raise RuntimeError("faster-whisper is not installed. Run: pip install faster-whisper  (see README > Offline ASR)")
-    t0 = time.perf_counter()
+    from . import denoise
+    audio, nz = denoise.filter_noise(audio, noise)
     base = {"model": status()["model"], "compute_type": COMPUTE}
     if audio.size < 1600:  # < 0.1 s
         return {"text": "", "segments": [], "language": language, "language_probability": 0, "audio_seconds": round(audio.size / 16000, 2),
@@ -113,7 +138,8 @@ def transcribe_audio(audio, language: str | None = "en") -> dict:
     text = " ".join(s["text"] for s in segs).strip()
     dur = getattr(info, "duration", 0) or audio.size / 16000
     return {"text": text, "segments": segs, "language": info.language, "language_probability": round(info.language_probability, 3),
-            "audio_seconds": round(dur, 2), "elapsed_seconds": round(elapsed, 2), "rtf": round(elapsed / dur, 3) if dur else None, **base}
+            "audio_seconds": round(dur, 2), "elapsed_seconds": round(elapsed, 2), "rtf": round(elapsed / dur, 3) if dur else None,
+            "noise": {"scene_db": nz["scene_db"], "quiet": not nz["applied"], "used": "noise filter" if nz["applied"] else "as recorded", "tried": {}}, **base}
 
 
 def wer(ref: str, hyp: str) -> dict:

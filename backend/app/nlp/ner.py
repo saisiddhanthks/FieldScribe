@@ -33,6 +33,7 @@ except Exception:  # pragma: no cover
 
 from . import lexicon as L
 from . import transformer_ner as _tner
+from . import voicetext as VT
 
 # ----------------------------------------------------------------- helpers
 
@@ -69,6 +70,9 @@ TIME_RX = re.compile(
     r"(?:\bat\s+|@\s*|\btime\s+|\baround\s+)?(?<![\d.])([01]?\d|2[0-3])[:.h ]([0-5]\d)(?:\s*(am|pm|hrs|hours|hr))?(?![\d])"
     r"|(?:\bat\s+)([01]\d|2[0-3])([0-5]\d)(?:\s*(?:hrs|hours|hr))?(?![\d.])"
 )
+
+
+_ANY_ROUTE = re.compile(r"(?<![a-z0-9])(?:" + "|".join(re.escape(a) for a, _ in ROUTE_IDX) + r")(?![a-z0-9])")
 
 
 def _parse_time(m: re.Match) -> str | None:
@@ -147,7 +151,11 @@ def _words_to_number(tokens: list[str]) -> float | None:
 
 
 def normalise(text: str) -> str:
-    t = text.lower()
+    return normalise_with_fixes(text)[0]
+
+
+def normalise_with_fixes(text: str) -> tuple[str, list[dict]]:
+    t, fixes = VT.repair(text)
     t = t.replace("’", "'").replace("–", "-").replace("—", "-")
     t = re.sub(r"(\d),(\d{3})", r"\1\2", t)          # 1,000 -> 1000
     t = re.sub(r"(\d)\s*%", r"\1 percent", t)
@@ -185,7 +193,7 @@ def normalise(text: str) -> str:
     t = re.sub(r"(\d+)\s+(\d{2})\s*(hrs|hours|hr)\b", r"\1:\2 \3", t)
     t = re.sub(r"(\d)\s*point\s*(\d)", r"\1.\2", t)
     t = re.sub(r"[ \t]+", " ", t).strip()
-    return t
+    return t, fixes
 
 
 UNKNOWN_META = {"rxnorm": None, "class": "Unrecognised", "default_route": None, "default_unit": "mg", "range": None}
@@ -330,6 +338,12 @@ def _attach_medication(t: str, mention: dict, next_start: int, prev_end: int, ne
     elif mention["method"] == "brand/alias":
         dconf = 0.94
         evidence.append(f"drug: Indian brand/alias '{mention['alias']}' -> {canon}")
+    elif mention["method"] == "sound":
+        dconf = round(min(0.72, 0.3 + 0.5 * mention["score"] / 100), 2)
+        evidence.append(f"drug: '{mention['alias']}' is not a word the formulary knows; it sounds like '{mention['matched']}' ({mention['score']}%) and the dose fits")
+    elif mention["method"] == "unknown":
+        dconf = 0.1
+        evidence.append(f"drug: a dose was heard after '{mention['alias']}', which matches nothing in the formulary")
     elif mention["method"] == "fuzzy":
         dconf = round(0.55 + 0.4 * (mention["score"] - 84) / 16, 2)
         evidence.append(f"drug: fuzzy match '{mention['alias']}' ~ '{mention['matched']}' ({mention['score']:.0f}%) - likely ASR mis-hearing")
@@ -413,7 +427,7 @@ def _attach_medication(t: str, mention: dict, next_start: int, prev_end: int, ne
         id=str(uuid.uuid4())[:8], kind="medication", text=t[mention["start"]:mention["end"]],
         start=mention["start"], end=mention["end"], fields=fields, confidence=round(conf, 3),
         negated=negated, evidence=evidence,
-        candidates=L.AMBIGUOUS.get(mention["alias"], []),
+        candidates=L.AMBIGUOUS.get(mention["alias"]) or mention.get("options") or [],
         codes={"rxnorm": meta.get("rxnorm"), "class": meta.get("class")},
     )
     return ent
@@ -609,6 +623,11 @@ def safety_review(entities: list[Entity], ctx: dict, vitals: list[dict], history
             e.flags.append(item)
             alerts.append(item)
 
+        if e.fields["drug"].source == "unknown":
+            hint = f" Could it be {' or '.join(e.candidates)}?" if e.candidates else ""
+            flag("critical", "UNKNOWN_DRUG", f"A dose was heard after '{e.text}', but the medicine was not recognised.{hint} Choose the medicine, or reject this entry")
+        if e.fields["drug"].source == "sound":
+            flag("critical", "SOUNDS_LIKE", f"Heard '{e.text}', taken as {drug}. Confirm the medicine with the crew member who gave it")
         if e.fields["drug"].source == "model-unknown":
             flag("critical", "UNKNOWN_DRUG", f"'{e.text}' looks like a medication (DistilBERT) but is not in the lexicon - confirm or correct the drug")
         if e.fields["drug"].source == "model+fuzzy":
@@ -745,6 +764,24 @@ def _merge_model(t: str, drugs: list[dict], procs: list[dict], spans: list[dict]
     return drugs, procs
 
 
+def _claimed(t: str, drugs: list[dict], hx_spans) -> list[tuple[int, int]]:
+    """Text already explained: known drugs with the dose beside them, history, vitals, and the volumes of fluids."""
+    out = [tuple(x) for x in hx_spans] + [(v["start"], v["end"]) for v in _extract_vitals(t)]
+    for i, d in enumerate(drugs):
+        a, b = _clause_bounds(t, d["start"])
+        stop = min(b, drugs[i + 1]["start"] if i + 1 < len(drugs) else b)
+        end, m = d["end"], DOSE_RX.search(t, d["end"], stop)
+        # "dextrose 25 percent 100 ml": the first dose after the name is its dose; a further one needs a name of its own
+        if m and not re.search(r"\.\s|;", t[d["end"]:m.start()]):
+            end = m.end()
+        else:
+            back = [x for x in DOSE_RX.finditer(t, a, d["start"])]
+            if back and d["start"] - back[-1].end() <= 12:
+                out.append((back[-1].start(), d["start"]))
+        out.append((d["start"], end))
+    return out
+
+
 # ----------------------------------------------------------------- public API
 
 def _fval(f):
@@ -765,7 +802,7 @@ def extract(text: str, history: list[dict] | None = None, use_model: bool | None
     from . import indic
     from . import history as HX
     mix = indic.to_english(text) if indic_layer else {"text": text, "mixed": False, "script": "latin", "replaced": []}          # Hindi / Kannada (any script) → English clinical text; plain English passes through
-    t = normalise(mix["text"])
+    t, fixes = normalise_with_fixes(mix["text"])
     hx = HX.extract(t)
     hx_spans = hx.pop("spans")
     drugs = _find_drugs(t)
@@ -778,6 +815,9 @@ def extract(text: str, history: list[dict] | None = None, use_model: bool | None
     model_spans = _tner.predict(t) if (_tner.available() if use_model is None else (use_model and _tner.available())) else []
     drugs, procs = _merge_model(t, drugs, procs, model_spans)
     drugs = [d for d in drugs if not any(d["start"] < b and a < d["end"] for a, b in hx_spans)]
+    # a dose that no recognised drug explains: match it by sound, or show it as unrecognised. It is never dropped.
+    claimed = _claimed(t, drugs, hx_spans)
+    drugs = sorted(drugs + VT.slots(t, claimed, DOSE_RX, UNIT_LOOKUP), key=lambda d: d["start"])
     drugs = [d for d in drugs if not re.search(r"(allerg(?:ic|y|ies)\s*(?:to|:)?\s*(?:[a-z]+\s*(?:,|and|/)\s*)*)$", t[max(0, d["start"] - 40):d["start"]])]
     all_starts = sorted([d["start"] for d in drugs] + [p["start"] for p in procs])
     # a route-like procedure straight after a drug ("salbutamol nebulisation 5 mg") belongs to that drug's phrase
@@ -825,12 +865,15 @@ def extract(text: str, history: list[dict] | None = None, use_model: bool | None
             alerts.append(item)
     alerts += HX.safety(HX.merge(stored.get("history"), hx), entities, safety_ctx, vitals)
     abcde = _abcde(t)
+    ents = [e.to_dict() for e in entities]
     return {
         "input": text,
         "normalised": t,
+        "tokens": VT.tokens(t, ents, vitals, {"time": TIME_RX, "dose": DOSE_RX, "route": _ANY_ROUTE, "neg": _NEG_RX}),
+        "repairs": fixes[:60],
         "language": {"code_mixed": mix["mixed"], "language": mix.get("language"), "script": mix["script"],
                      "translated": [{"from": a, "to": b} for a, b in mix["replaced"]][:40]},
-        "entities": [e.to_dict() for e in entities],
+        "entities": ents,
         "patient": ctx,
         "vitals": vitals,
         "workflow": workflow,
@@ -843,7 +886,7 @@ def extract(text: str, history: list[dict] | None = None, use_model: bool | None
             "needs_review": sum(1 for e in entities if e.confidence < 0.75 or any(f["level"] == "critical" for f in e.flags)),
             "mean_confidence": round(sum(e.confidence for e in entities) / len(entities), 3) if entities else None,
         },
-        "engine": {"name": "fieldscribe-hybrid-ner", "version": "3.0", "fuzzy": HAS_FUZZ,
+        "engine": {"name": "fieldscribe-hybrid-ner", "version": "4.0", "fuzzy": HAS_FUZZ,
                    "transformer": _tner.available(), "model_spans": model_spans},
     }
 

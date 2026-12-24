@@ -212,7 +212,35 @@ NUM_HI: dict[str, float] = {
     "ath": 8, "nau": 9, "das": 10, "gyarah": 11, "barah": 12, "pandrah": 15, "bees": 20, "bis": 20, "pachchees": 25, "tees": 30, "chalis": 40,
     "chaalis": 40, "pachas": 50, "pachaas": 50, "assi": 80, "nabbe": 90, "dedh": 1.5, "dhai": 2.5, "aadha": 0.5, "adha": 0.5,
 }
+_HI_0_99 = """शून्य एक दो तीन चार पांच छह सात आठ नौ दस ग्यारह बारह तेरह चौदह पंद्रह सोलह सत्रह अठारह उन्नीस बीस इक्कीस बाईस तेईस चौबीस पच्चीस छब्बीस
+सत्ताईस अट्ठाईस उनतीस तीस इकतीस बत्तीस तैंतीस चौंतीस पैंतीस छत्तीस सैंतीस अड़तीस उनतालीस चालीस इकतालीस बयालीस तैंतालीस चौवालीस पैंतालीस छियालीस सैंतालीस
+अड़तालीस उनचास पचास इक्यावन बावन तिरेपन चौवन पचपन छप्पन सत्तावन अट्ठावन उनसठ साठ इकसठ बासठ तिरसठ चौंसठ पैंसठ छियासठ सड़सठ अड़सठ उनहत्तर सत्तर इकहत्तर
+बहत्तर तिहत्तर चौहत्तर पचहत्तर छिहत्तर सतहत्तर अठहत्तर उनासी अस्सी इक्यासी बयासी तिरासी चौरासी पचासी छियासी सत्तासी अट्ठासी नवासी नब्बे इक्यानवे बानवे तिरानवे
+चौरानवे पचानवे छियानवे सत्तानवे अट्ठानवे निन्यानवे""".split()
+_HI_VARIANTS = {"पाँच": 5, "छः": 6, "छे": 6, "छै": 6, "पन्द्रह": 15, "पंद्रा": 15, "बाइस": 22, "तेइस": 23, "पचीस": 25, "सत्ताइस": 27, "अठाईस": 28, "अट्ठाइस": 28,
+                "उन्तीस": 29, "तेंतीस": 33, "चौतीस": 34, "पैतीस": 35, "सैतीस": 37, "अरतीस": 38, "अडतीस": 38, "चवालीस": 44, "पैतालीस": 45, "सैतालीस": 47,
+                "अडतालीस": 48, "अरतालीस": 48, "अठावन": 58, "चौसठ": 64, "पैसठ": 65, "अडसठ": 68, "अरसठ": 68, "चियानवे": 96, "छियानबे": 96, "छानवे": 96,
+                "पंचानवे": 95, "पिचानवे": 95, "चौरानबे": 94, "अठानवे": 98, "नव्वे": 90, "नब्बें": 90, "अठासी": 88, "डेढ़": 1.5, "ढाई": 2.5, "आधा": 0.5}
+
+
+def _hi_numbers() -> dict[str, float]:
+    if len(_HI_0_99) != 100:
+        raise ValueError("the Hindi number table must have 100 entries")
+    out = {romanise(w): float(i) for i, w in enumerate(_HI_0_99)}
+    out.update({romanise(w): float(v) for w, v in _HI_VARIANTS.items()})
+    out.pop("do", None)                                   # also an English word: handled by _DO
+    return {k: v for k, v in out.items() if len(k) >= 2}
+
+
+NUM_HI.update({k: v for k, v in _hi_numbers().items() if k not in NUM_HI})
+
+_KN_TENS = {"ippatt": 20, "moovatt": 30, "muvatt": 30, "nalavatt": 40, "aivatt": 50, "aravatt": 60, "eppatt": 70, "embatt": 80, "tombatt": 90}
+_KN_ONES = {"ondu": 1, "eradu": 2, "mooru": 3, "muru": 3, "naalku": 4, "nalku": 4, "aidu": 5, "aaru": 6, "aru": 6, "elu": 7, "entu": 8, "ombattu": 9}
+_KN_TEENS = {"hannondu": 11, "hanneradu": 12, "hadimooru": 13, "hadimuru": 13, "hadinalku": 14, "hadinaalku": 14, "hadinaidu": 15, "hadinaru": 16,
+             "hadinaaru": 16, "hadinelu": 17, "hadinentu": 18, "hattombattu": 19}
+
 NUM_KN: dict[str, float] = {
+    **{a[:len(a)] + b: float(x + y) for a, x in _KN_TENS.items() for b, y in _KN_ONES.items()}, **{k: float(v) for k, v in _KN_TEENS.items()},
     # Kannada
     "ondu": 1, "eradu": 2, "mooru": 3, "muru": 3, "naalku": 4, "nalku": 4, "aidu": 5, "aaru": 6, "elu": 7, "eelu": 7, "entu": 8,
     "ombattu": 9, "hattu": 10, "hadinaidu": 15, "ippattu": 20, "moovattu": 30, "muvattu": 30, "nalavattu": 40, "aivattu": 50,
@@ -225,6 +253,10 @@ LOANWORDS: dict[str, str] = {
     "nebyulaiseshan": "nebulisation", "nebulaizeshan": "nebulisation", "nebulaijeshan": "nebulisation", "nebulaiser": "nebuliser",
     "nebyulaizeshan": "nebulisation", "injekshan": "injection", "injekshn": "injection", "injakshan": "injection", "injeshan": "injection",
     "aksijan": "oxygen", "oksijan": "oxygen", "aksijana": "oxygen", "oksijana": "oxygen", "salain": "saline", "selain": "saline",
+    "blad preshar": "blood pressure", "blad presar": "blood pressure", "bladpreshar": "blood pressure", "blood preshar": "blood pressure", "palsa": "pulse",
+    "palas": "pulse", "bata": "by", "batta": "by", "shugr": "sugar", "shugara": "sugar", "tempreshar": "temperature", "satureshan": "spo2",
+    "seechureshan": "spo2", "mili gram": "mg", "mili gram": "mg", "mili litar": "ml", "maikro gram": "mcg", "masak": "mask", "aubasijan": "oxygen",
+    "aksisan": "oxygen", "oksisan": "oxygen", "aksisana": "oxygen", "auksijan": "oxygen", "obsijan": "oxygen",
     "shugar": "sugar", "bi pi": "bp", "bipi": "bp", "pals": "pulse", "es pi o tu": "spo2", "spo tu": "spo2", "sirap": "syrup",
     "tebalet": "tablet", "tabalet": "tablet", "teblet": "tablet", "glukoj": "glucose", "glukoz": "glucose", "glukos": "glucose",
     "dekstroj": "dextrose", "dekstros": "dextrose", "edrinalin": "adrenaline", "adrinalin": "adrenaline", "edrenalin": "adrenaline",

@@ -1,6 +1,6 @@
 import React, { lazy, ReactNode, Suspense } from 'react'
 import ReactDOM from 'react-dom/client'
-import { BrowserRouter, Link, Navigate, Route, Routes } from 'react-router-dom'
+import { BrowserRouter, HashRouter, Link, Navigate, Route, Routes } from 'react-router-dom'
 import { ShieldOff } from 'lucide-react'
 import './index.css'
 import { Shell } from './components/Shell'
@@ -9,6 +9,9 @@ import { AuthGate, useAuth } from './components/Auth'
 import { NAV, visible, type Role } from './lib/nav'
 import { CommandHost } from './components/Command'
 import { Spinner } from './components/ui'
+import { PHONE } from './lib/audio'
+
+const Router = PHONE ? HashRouter : BrowserRouter      // inside the phone app there is no server to answer deep links
 
 const Command = lazy(() => import('./pages/Command'))
 const Capture = lazy(() => import('./pages/Capture'))
@@ -57,13 +60,13 @@ window.addEventListener('beforeinstallprompt', (e: any) => {
   ;(window as any).__fsInstall = async () => { e.prompt(); await e.userChoice; (window as any).__fsInstallReady = false; window.dispatchEvent(new Event('fs:installable')) }
   window.dispatchEvent(new Event('fs:installable'))
 })
-if ('serviceWorker' in navigator && location.protocol !== 'file:' && !(import.meta as any).env?.DEV) {
+if (!PHONE && 'serviceWorker' in navigator && location.protocol !== 'file:' && !(import.meta as any).env?.DEV) {
   window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}))
 }
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <BrowserRouter>
+    <Router>
       <ToastHost>
         <AuthGate>
         <CommandHost>
@@ -90,6 +93,6 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
         </CommandHost>
         </AuthGate>
       </ToastHost>
-    </BrowserRouter>
+    </Router>
   </React.StrictMode>,
 )

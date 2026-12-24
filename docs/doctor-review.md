@@ -48,3 +48,31 @@ FieldScribe warns about these. Which are right, wrong or missing?
 ## 4. Real speech
 
 10. Could we record a few staged handovers, with consent and no real patient details, to measure accuracy?
+
+## Added in v4: medicines and dose ranges to check
+
+These single-dose adult ranges only decide when FieldScribe raises a warning. Please correct any that are wrong.
+
+| Medicine | Default route | Range now |
+|---|---|---|
+| Oxytocin | IM | 5 to 40 units |
+| Misoprostol | PO | 200 to 800 mcg |
+| Atorvastatin | PO | 40 to 80 mg |
+| Heparin | IV | 2500 to 10000 units |
+| Enoxaparin | SC | 20 to 120 mg |
+| Phenytoin | IV | 100 to 1500 mg |
+| Levetiracetam | IV | 500 to 4500 mg |
+| Lorazepam | IV | 1 to 4 mg |
+| Calcium gluconate | IV | 10 to 30 mL |
+| Sodium bicarbonate | IV | 50 to 100 mL |
+| Noradrenaline | IV | 2 to 30 mcg |
+| Dopamine | IV | 200 to 400 mg |
+| Labetalol | IV | 10 to 80 mg |
+| Budesonide | NEB | 0.25 to 2 mg |
+| Ranitidine | IV | 50 to 150 mg |
+| Mannitol | IV | 100 to 500 mL |
+| Pralidoxime | IV | 1 to 2 g |
+| Anti-snake venom | IV | 8 to 20 vials |
+| Oral glucose | PO | 10 to 30 g |
+
+Question: when speech was unclear, is it right to stop signing until the crew names the medicine, or does that delay care too much?

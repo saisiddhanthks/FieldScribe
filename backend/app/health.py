@@ -71,8 +71,13 @@ def checks(dist: Path) -> dict:
     a = asr.status()
     name = str(a.get("model") or "")
     local = os.path.isdir(name)
-    if not a["available"]:
-        st, det, fix = "fail", "faster-whisper is not installed", ".\\.venv\\Scripts\\pip install -r backend\\requirements-asr.txt"
+    fetch = ".\\.venv\\Scripts\\python backend\\fetch_model.py"
+    if a.get("engine", "") and "MedASR" in a["engine"]:
+        off = [n for n, k in (("noise filter", "noise_filter"), ("voice isolation", "voice_isolation")) if not a[k]]
+        st, det, fix = ("warn", f"MedASR ready, but {' and '.join(off)} missing", fetch) if off else \
+            ("ok", "MedASR (clinical English), noise filter and voice isolation are ready offline", None)
+    elif not a["available"]:
+        st, det, fix = "fail", "No speech model is installed", fetch
     elif a.get("error"):
         st, det, fix = "fail", a["error"][:160], "Check the model folder, or run: .\\.venv\\Scripts\\python backend\\fetch_model.py small"
     elif local:
@@ -80,7 +85,7 @@ def checks(dist: Path) -> dict:
     else:
         st, det, fix = "warn", f"Model '{name}' will download from the internet on first use", \
             ".\\.venv\\Scripts\\python backend\\fetch_model.py small   (or base for older laptops)"
-    out.append(_item("asr", "Speech recognition (Whisper)", st, det, fix, "AI models"))
+    out.append(_item("asr", "Speech recognition", st, det, fix, "AI models"))
     m = mic()
     out.append(_item("mic", "Microphone access (Windows)", "fail" if m["windows_blocked"] else "ok",
                      f"Blocked by Windows: {m['windows_blocked']}" if m["windows_blocked"] else

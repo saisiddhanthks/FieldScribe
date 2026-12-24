@@ -9,6 +9,9 @@
  * Windows privacy settings, used by another app, no microphone, insecure page on a phone).
  */
 
+/** True in the Android and iPhone app, where the backend runs inside the app itself. */
+export const PHONE = !!(import.meta as any).env?.VITE_PHONE
+
 export type MicProblem = { code: string; title: string; fix: string; windows?: boolean }
 
 export function explainMicError(e: any): MicProblem {
@@ -20,6 +23,8 @@ export function explainMicError(e: any): MicProblem {
         ? 'Phones and tablets need the secure address (https://…:8443). Open Settings → Preferences & app → Use it on phones.'
         : 'Use Microsoft Edge or Google Chrome.',
     }
+  if (PHONE && (name === 'NotAllowedError' || name === 'SecurityError'))
+    return { code: 'denied', title: 'FieldScribe may not use the microphone', fix: 'Open your phone’s Settings → Apps → FieldScribe (on iPhone: Settings → Safari) and allow the microphone, then try again.' }
   if (name === 'NotAllowedError' || name === 'SecurityError' || name === 'PermissionDeniedError')
     return {
       code: 'denied', title: 'Microphone permission is blocked', windows: true,
@@ -213,3 +218,9 @@ export function setVoiceLock(v: Partial<VoiceLock>) {
   try { localStorage.setItem(VL, JSON.stringify({ ...voiceLock(), ...v })) } catch { /* noop */ }
   window.dispatchEvent(new Event('fs:voicelock'))
 }
+
+// ---------------------------------------------------------------- noise filter preference (per device)
+
+const NF = 'fs_noise'
+export const noiseMode = (): 'auto' | 'on' | 'off' => { try { return (localStorage.getItem(NF) as any) || 'auto' } catch { return 'auto' } }
+export const setNoiseMode = (v: string) => { try { localStorage.setItem(NF, v) } catch { /* storage blocked */ } }

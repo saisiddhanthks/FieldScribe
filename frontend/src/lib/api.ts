@@ -1,4 +1,5 @@
 import { asrLang } from './lang'
+import { noiseMode } from './audio'
 
 const BASE = (import.meta as any).env?.VITE_API_BASE || ''
 
@@ -54,6 +55,7 @@ export const api = {
     const fd = new FormData()
     fd.append('file', blob, blob.type === 'audio/wav' ? 'dictation.wav' : 'dictation.webm')
     fd.append('language', language)
+    fd.append('noise', noiseMode())
     if (lock?.on) {
       fd.append('voice_lock', '1')
       fd.append('speakers', (lock.speakers || []).join(','))

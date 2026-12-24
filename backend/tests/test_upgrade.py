@@ -261,7 +261,7 @@ def test_filter_keeps_crew_and_drops_bystander(voices):
 def test_voice_api_enrol_lock_and_delete(auth_on, voices, monkeypatch):
     heard = {}
 
-    def fake_asr(audio, language="en"):
+    def fake_asr(audio, language="en", noise="auto", sample=None):
         heard["seconds"] = audio.size / 16000
         return {"text": "ondansetron 4 mg iv" if audio.size else "", "segments": [], "language": "en", "language_probability": 1,
                 "audio_seconds": round(audio.size / 16000, 2), "elapsed_seconds": 0.01, "rtf": 0.01, "model": "fake", "compute_type": "int8"}

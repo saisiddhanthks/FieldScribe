@@ -100,11 +100,11 @@ def test_hybrid_compare_runs_without_model():
 def test_hybrid_merge_with_simulated_model(monkeypatch):
     """Exercise the rules+DistilBERT merge without torch by simulating model spans."""
     from app.nlp import ner, transformer_ner
-    text = "gave levipil 500 mg iv, patient stable after"
+    text = "gave zorvexin 500 mg iv, patient stable after"
 
     def fake_predict(t):
         out = []
-        for w, lab, p in [("levipil", "DRUG", 0.95), ("500", "DOSE", 0.99), ("stable", "DRUG", 0.9), ("after", "DRUG", 0.9)]:
+        for w, lab, p in [("zorvexin", "DRUG", 0.95), ("500", "DOSE", 0.99), ("stable", "DRUG", 0.9), ("after", "DRUG", 0.9)]:
             i = t.find(w)
             out.append({"start": i, "end": i + len(w), "label": lab, "score": p, "text": w})
         return out
@@ -112,7 +112,7 @@ def test_hybrid_merge_with_simulated_model(monkeypatch):
     monkeypatch.setattr(transformer_ner, "predict", fake_predict)
     r = ner.extract(text)
     meds = [e for e in r["entities"] if e["kind"] == "medication"]
-    assert [e["text"] for e in meds] == ["levipil"]          # 'stable'/'after' rejected: stopword, no drug context
+    assert [e["text"] for e in meds] == ["zorvexin"]          # 'stable'/'after' rejected: stopword, no drug context
     assert any(f["code"] == "UNKNOWN_DRUG" and f["level"] == "critical" for f in meds[0]["flags"])
 
 

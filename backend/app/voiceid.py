@@ -527,6 +527,30 @@ def filter_speakers(wav: np.ndarray, prints: dict[str, dict], strictness: str = 
             "windows": int(len(emb)), "ms": round((time.perf_counter() - t0) * 1000)}
 
 
+def best_sample(wav: np.ndarray, prints: dict[str, dict], seconds: float = 3.0) -> np.ndarray | None:
+    """The three seconds of this recording that sound most like an enrolled crew member: what voice isolation then follows."""
+    n = int(seconds * SR)
+    if not prints or len(wav) < n:
+        return None
+    x = normalize_volume(wav)
+    mel = mel_frames(x)
+    if len(mel) < PARTIAL:
+        return None
+    mels, starts = _partials(mel, 25)
+    emb = _encode(mels)
+    snr = snr_db(x)
+    E = np.stack([for_scene(p, snr)[0] for p in prints.values()])
+    sim = (emb @ E.T).max(axis=1)
+    level = np.array([float(np.sqrt(np.mean(x[s * HOP:s * HOP + PARTIAL * HOP] ** 2))) for s in starts])
+    sim = sim - 0.3 * (level < 0.35 * level.max())
+    best, at = -9.0, 0
+    for k in range(0, max(1, len(wav) - n + 1), 4000):
+        inside = (starts * HOP >= k) & (starts * HOP + PARTIAL * HOP <= k + n)
+        if inside.any() and sim[inside].mean() > best:
+            best, at = float(sim[inside].mean()), k
+    return wav[at:at + n]
+
+
 def score_clip(wav: np.ndarray, prints: dict[str, dict]) -> list[dict]:
     e, _ = embed(wav)
     out = [{"name": n, "score": round(cosine(e, p["embedding"]), 3), "threshold": p.get("threshold", THRESH_DEFAULT)} for n, p in prints.items()]

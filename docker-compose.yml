@@ -37,7 +37,6 @@ services:
       - fieldscribe-data:/data                       # encrypted device DB, its key and the audit ledger
       - whisper-cache:/root/.cache/huggingface       # speech model, downloaded once
       - ./backend/maps:/app/backend/maps             # offline street map (run fetch_map.py first)
-      - ./backend/models:/app/backend/models         # trained DistilBERT and Whisper models if present
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
       interval: 15s

@@ -1,3 +1,4 @@
-# Offline speech recognition (optional but recommended)
+# Offline speech recognition
+onnxruntime>=1.18        # MedASR, noise filter, voice isolation
 faster-whisper>=1.0.3
 av>=14

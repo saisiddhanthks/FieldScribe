@@ -9,7 +9,7 @@ import { api, fmtDT, ROUTE_LABEL, VITAL_COLOR, VITAL_LABEL } from '../lib/api'
 import { entrySentence, listenConfirm, readbackOn, speak } from '../lib/speech'
 import { ClockPanel } from '../components/Clinical'
 import { LevelDot, MicPicker, MicProblemCard, VoiceLockStrip, useRecorder } from '../components/Mic'
-import { setVoiceLock, voiceLock, type VoiceLock } from '../lib/audio'
+import { noiseMode, PHONE, setNoiseMode, setVoiceLock, voiceLock, type VoiceLock } from '../lib/audio'
 import { useAuth } from '../components/Auth'
 import { ConfBar, Empty, FlagLine, Hash, Modal, Numeric, Panel, Status, Triage, useFetch, useToast } from '../components/ui'
 
@@ -75,11 +75,15 @@ export default function Capture() {
     if (!ex) return []
     const kept = new Set(ents.filter(e => e.status !== 'rejected').map(e => e.id))
     const rank: Record<string, number> = { critical: 0, warning: 1, info: 2 }
-    return ex.alerts.filter((a: any) => !a.entity_id || kept.has(a.entity_id)).sort((a: any, b: any) => rank[a.level] - rank[b.level])
+    const named = new Set(ents.filter(e => e.fields.drug?.source === 'emt').map(e => e.id))
+    const nameFlags = ['UNKNOWN_DRUG', 'SOUNDS_LIKE', 'ASR_UNCERTAIN', 'MODEL_DETECTED', 'AMBIGUOUS_DRUG', 'LOW_CONFIDENCE']
+    return ex.alerts.filter((a: any) => (!a.entity_id || kept.has(a.entity_id)) && !(named.has(a.entity_id) && nameFlags.includes(a.code))).sort((a: any, b: any) => rank[a.level] - rank[b.level])
   }, [ex, ents])
   const [showInfo, setShowInfo] = useState(false)
   const mustAck = alerts.filter((a: any) => a.level === 'critical')
   const allAck = mustAck.every((a: any, i: number) => ack[a.code + i])
+
+  const unnamed = ents.filter(e => e.status !== 'rejected' && UNNAMED(e))
 
   const updateField = (id: string, k: string, v: any) => setEnts(es => es.map(e => e.id !== id ? e : {
     ...e, edited: true, fields: { ...e.fields, [k]: { ...(e.fields[k] || {}), value: v, confidence: 1, source: 'emt' } },
@@ -183,6 +187,7 @@ export default function Capture() {
                   </div>
                 )}
                 <Highlighted text={ex.normalised} ents={ents} vitals={ex.vitals} />
+                <TokenStrip tokens={ex.tokens} repairs={ex.repairs} />
                 <div className="flex flex-wrap gap-3 mt-3 text-[12px] text-dim">
                   <span><span className="ent-medication px-1 rounded">drug</span> medication</span>
                   <span><span className="ent-procedure px-1 rounded">proc</span> procedure</span>
@@ -275,9 +280,10 @@ export default function Capture() {
                 <MiniStat l="Withheld" v={ents.filter(e => e.status === 'withheld').length} c="#ff4b4b" />
                 <MiniStat l="Rejected" v={ents.filter(e => e.status === 'rejected').length} c="#8a979f" />
               </div>
-              <button className="btn-pri w-full h-11 justify-center text-[15px]" data-key="sign" title="Ctrl + Enter" disabled={!ex || busy || !!phase || !allAck || !incId || !signer} onClick={sign}>
+              <button className="btn-pri w-full h-11 justify-center text-[15px]" data-key="sign" title="Ctrl + Enter" disabled={!ex || busy || !!phase || !allAck || unnamed.length > 0 || !incId || !signer} onClick={sign}>
                 {busy ? <Loader2 size={16} className="animate-spin" /> : <ShieldCheck size={17} />}Confirm and sign record
               </button>
+              {unnamed.length > 0 && <p className="text-[13px] text-alarm">Choose the medicine for “{unnamed[0].text}”, or reject that entry, to enable signing.</p>}
               {!allAck && <p className="text-[13px] text-alarm">Acknowledge the critical flags above to enable signing.</p>}
               {phase && <p className="text-[13px] text-spo2 flex items-center gap-2"><Loader2 size={14} className="animate-spin" />{phase === 'reading' ? 'Reading the record back…' : 'Listening: say "confirm" or "cancel"'}</p>}
               {readbackOn() && !phase && <p className="text-[12px] text-faint">Read-back is on: the record is read aloud and you confirm by voice.</p>}
@@ -362,7 +368,53 @@ function Highlighted({ text, ents, vitals }: { text: string; ents: Ent[]; vitals
   return <p className="text-[16px] leading-[1.9] text-dim">{out}</p>
 }
 
-const UNITS = ['mg', 'mcg', 'g', 'mL', 'L', 'L/min', 'units', 'puffs', 'tab']
+const TOKEN: Record<string, [string, string]> = {
+  DRUG: ['medicine', '#3ee07f'], DOSE: ['dose', '#f3cf3a'], ROUTE: ['route', '#c08bff'], TIME: ['time', '#ffa733'], VITAL: ['vital', '#35d0f0'],
+  CARE: ['procedure', '#35d0f0'], NEG: ['not given', '#ff4b4b'], NUM: ['number', '#8a979f'],
+}
+
+/** What each heard word was taken as, and what was corrected on the way from speech to record. */
+function TokenStrip({ tokens, repairs }: { tokens?: any[]; repairs?: any[] }) {
+  const [all, setAll] = useState(false)
+  if (!tokens?.length) return null
+  const shown = all ? tokens : tokens.filter(t => t.l !== 'WORD')
+  const stray = tokens.filter(t => t.l === 'NUM').length
+  return (
+    <div className="mt-3 border-t border-line pt-3" data-testid="tokens">
+      <div className="flex items-center gap-3 text-[13px] text-dim mb-2">
+        <span><b className="text-ink font-medium">Tokens</b> · {tokens.length} read, {tokens.filter(t => !['WORD', 'NUM'].includes(t.l)).length} used{stray ? `, ${stray} number${stray > 1 ? 's' : ''} not used` : ''}</span>
+        <button className="text-spo2 hover:underline ml-auto min-h-[28px]" onClick={() => setAll(x => !x)}>{all ? 'Only used tokens' : 'Show every word'}</button>
+      </div>
+      <div className="flex flex-wrap gap-1.5">
+        {shown.map((t, i) => {
+          const m = TOKEN[t.l]
+          return <span key={i} className="inline-flex items-baseline gap-1.5 rounded border border-line2 bg-black px-2 py-0.5 text-[13.5px]" style={m ? { borderColor: m[1] + '66' } : undefined}>
+            <span className={m ? 'text-ink' : 'text-faint'}>{t.t}</span>{m && <span className="text-[11.5px]" style={{ color: m[1] }}>{m[0]}</span>}
+          </span>
+        })}
+      </div>
+      {!!repairs?.length && <p className="text-[13px] text-dim mt-2">Read as: {repairs.slice(0, 8).map((r, i) => <span key={i}>{i ? ' · ' : ''}<span className="text-faint">{r.from}</span> → <span className="text-ink">{r.to}</span></span>)}</p>}
+    </div>
+  )
+}
+
+/** After a dictation: how noisy it was, what was filtered, and any number that could have been heard differently. */
+function HearingNote({ m }: { m: any }) {
+  if (!m?.noise) return null
+  const n = m.noise
+  const loud = n.scene_db < 10, low = m.confidence != null && m.confidence < 0.72
+  return (
+    <div className="mt-2.5 rounded-md border border-line bg-black/40 px-3 py-2 text-[13px] text-dim space-y-1" data-testid="hearing">
+      <p>{n.quiet ? 'Quiet scene, so no filter was needed.' : n.used === 'as recorded' ? 'Noisy scene. The original recording was the clearest, so it was used.' : `Noisy scene. ${n.used === 'voice isolation' ? 'Other voices were taken out before recognition.' : 'Background noise was taken out before recognition.'}`}
+        {m.confidence != null && <> Certainty <span className="num text-ink">{Math.round(m.confidence * 100)}%</span>.</>}</p>
+      {!!m.unsure?.length && <p className="text-warn">Check {m.unsure.map((u: any) => `“${u.heard}” (it could be ${u.or.join(' or ')})`).join(', ')}.</p>}
+      {(low || loud) && <p className="text-warn">{loud ? 'It was very loud here.' : 'Some words were unclear.'} Hold the microphone close and check every dose before signing.</p>}
+    </div>
+  )
+}
+
+const UNITS = ['mg', 'mcg', 'g', 'mL', 'L', 'L/min', 'units', 'puffs', 'tab', 'amp', 'vials', 'mEq']
+const UNNAMED = (e: Ent) => e.kind === 'medication' && ['unknown', 'model-unknown'].includes(e.fields.drug?.source)
 
 function EntityCard({ e, lex, onField, onStatus }: { e: Ent; lex: any; onField: any; onStatus: any }) {
   const [why, setWhy] = useState(false)
@@ -388,11 +440,18 @@ function EntityCard({ e, lex, onField, onStatus }: { e: Ent; lex: any; onField: 
           </div>
         </div>
       </div>
+      {isMed && ['unknown', 'sound'].includes(f.drug.source) && e.candidates?.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 px-3 pt-2 text-[13px]"><span className="text-dim">Did they say</span>
+          {e.candidates.map((c: string) => <button key={c} className="chip h-8 px-3 border border-line2 bg-raise text-ink hover:border-hr/60" onClick={() => onField(e.id, 'drug', c)}>{c}</button>)}
+        </div>
+      )}
       <div className="grid grid-cols-2 md:grid-cols-6 gap-2 p-3">
         {isMed ? (
           <>
             <Field label="Drug" conf={f.drug} className="col-span-2">
-              <select className="input" value={f.drug.value || ''} onChange={ev => onField(e.id, 'drug', ev.target.value)}>
+              <select className={clsx('input', UNNAMED(e) && 'border-alarm')} value={UNNAMED(e) ? '' : f.drug.value || ''} onChange={ev => ev.target.value && onField(e.id, 'drug', ev.target.value)}>
+                {UNNAMED(e) && <option value="">Not recognised: choose</option>}
+                {!UNNAMED(e) && f.drug.value && !(lex?.drugs || []).some((d: any) => d.name === f.drug.value) && <option>{f.drug.value}</option>}
                 {(lex?.drugs || [{ name: f.drug.value }]).map((d: any) => <option key={d.name}>{d.name}</option>)}
               </select>
             </Field>
@@ -448,7 +507,7 @@ function Field({ label, conf, children, className }: { label: string; conf?: any
   const tone = !conf ? '' : conf.source === 'emt' ? 'text-co2' : conf.confidence >= 0.85 ? 'text-faint' : conf.confidence >= 0.6 ? 'text-warn' : 'text-alarm'
   return (
     <label className={clsx('block text-[12px] text-dim', className)}>
-      <span className="flex justify-between mb-1"><span>{label}</span>{conf && <span className={tone}>{src === 'emt' ? 'EMT' : src === 'default' ? 'default' : src === 'missing' ? 'missing' : src === 'fuzzy' ? 'auto-corrected' : `${Math.round(conf.confidence * 100)}%`}</span>}</span>
+      <span className="flex justify-between mb-1"><span>{label}</span>{conf && <span className={tone}>{src === 'emt' ? 'EMT' : src === 'default' ? 'default' : src === 'missing' ? 'missing' : src === 'fuzzy' ? 'auto-corrected' : src === 'sound' ? 'by sound' : src === 'unknown' ? 'not known' : `${Math.round(conf.confidence * 100)}%`}</span>}</span>
       {children}
     </label>
   )
@@ -463,12 +522,14 @@ function Recorder({ asr, onText }: { asr: any; onText: (t: string, meta: any) =>
   const [busy, setBusy] = useState(false)
   const [vl, setVl] = useState<VoiceLock>(voiceLock())
   const [lastLock, setLastLock] = useState<any>(null)
+  const [heard, setHeard] = useState<any>(null)
+  const [nf, setNf] = useState(noiseMode())
   const { data: vs, reload: reloadVs } = useFetch(() => api.voiceStatus().catch(() => null), [])
   useEffect(() => { const h = () => setVl(voiceLock()); window.addEventListener('fs:voicelock', h); return () => window.removeEventListener('fs:voicelock', h) }, [])
   const enrolled = !!vs?.me
   const lockOn = vl.on && enrolled && vs?.available
   const partners = (vs?.roster || []).filter((p: any) => p.user_id !== user?.id)
-  const start = async () => { setLastLock(null); await r.start() }
+  const start = async () => { setLastLock(null); setHeard(null); await r.start() }
   const stop = async () => {
     const res = await r.stop()
     if (!res) return
@@ -476,8 +537,8 @@ function Recorder({ asr, onText }: { asr: any; onText: (t: string, meta: any) =>
     if (res.peak < 0.004) return toast('err', 'Only silence was recorded. Check the microphone is not muted, or pick another one from the list.')
     setBusy(true)
     try {
-      const out: any = await api.asr(res.wav, asrLang(), lockOn ? { on: true, speakers: vl.partners, strictness: vl.strictness } : undefined)
-      setLastLock(out.voice_lock || null)
+      const out: any = await api.asr(res.wav, PHONE ? 'en' : asrLang(), lockOn ? { on: true, speakers: vl.partners, strictness: vl.strictness } : undefined)
+      setLastLock(out.voice_lock || null); setHeard(out)
       if (!out.text) toast('info', out.voice_lock ? 'No words from an enrolled crew voice. Speak closer to the microphone.' : 'No speech detected. Try again closer to the mic.')
       else { onText(out.text, out); toast('ok', `Transcribed ${out.audio_seconds}s on-device in ${out.elapsed_seconds}s${out.voice_lock ? ` · voice lock kept ${out.voice_lock.kept_s}s, dropped ${out.voice_lock.dropped_s}s` : ''}`) }
     } catch (e: any) { toast('err', e.message) } finally { setBusy(false) }
@@ -487,7 +548,7 @@ function Recorder({ asr, onText }: { asr: any; onText: (t: string, meta: any) =>
       <div className="rounded-md border border-line bg-black overflow-hidden relative">
         <canvas ref={r.canvas} className="w-full h-[70px] block" />
         {!r.on && !busy && <div className="absolute inset-0 flex items-center justify-center text-[13px] text-faint">Microphone idle</div>}
-        {busy && <div className="absolute inset-0 flex items-center justify-center gap-2 text-[13px] text-spo2"><Loader2 size={14} className="animate-spin" />{lockOn ? 'Checking voices, then ' : ''}transcribing on this device ({asr?.model} · {asr?.compute_type})</div>}
+        {busy && <div className="absolute inset-0 flex items-center justify-center gap-2 text-[13px] text-spo2"><Loader2 size={14} className="animate-spin" />{lockOn ? 'Checking voices, then ' : ''}filtering noise and transcribing on this device</div>}
       </div>
       <div className="flex flex-wrap items-center gap-3 mt-2.5">
         {!r.on ? (
@@ -499,7 +560,7 @@ function Recorder({ asr, onText }: { asr: any; onText: (t: string, meta: any) =>
         {r.on && r.label && <span className="text-[13px] text-dim truncate max-w-[240px]">{r.label}</span>}
         {!r.on && <MicPicker disabled={busy} />}
         <span className={clsx('text-[13px]', asr?.available ? 'text-dim' : 'text-warn')}>
-          {asr?.available ? `Offline speech · Whisper ${asr.model} ${asr.compute_type}${asr.loaded ? '' : ' (loads on first use)'}` : 'Offline ASR not installed on this server: pip install faster-whisper. Typing still works.'}
+          {asr?.available ? `Offline speech · ${asr.model}` : 'The speech model is not installed. Run the FieldScribe installer again. Typing still works.'}
         </span>
       </div>
       {r.on && r.silent && (
@@ -535,6 +596,14 @@ function Recorder({ asr, onText }: { asr: any; onText: (t: string, meta: any) =>
           {enrolled && <button className="text-faint hover:text-ink" onClick={reloadVs} aria-label="Refresh voice roster"><RefreshCw size={13} /></button>}
         </div>
       )}
+      {asr?.noise_filter && (
+        <label className="mt-2.5 flex flex-wrap items-center gap-2 text-[13px] text-dim">Noise filter
+          <select className="input h-8 w-auto py-0 text-[13px]" value={nf} onChange={e => { setNf(e.target.value as any); setNoiseMode(e.target.value) }}>
+            <option value="auto">Automatic (when it is noisy)</option><option value="on">Always try it</option><option value="off">Off</option>
+          </select>
+        </label>
+      )}
+      <HearingNote m={heard} />
       <VoiceLockStrip lock={lastLock} />
     </div>
   )
@@ -577,6 +646,7 @@ function NewIncident({ open, onClose, onCreated }: any) {
 function LangPicker() {
   const [l, setL] = useState<AsrLang>(asrLang())
   useEffect(() => { const h = () => setL(asrLang()); window.addEventListener('fs:asrlang', h); return () => window.removeEventListener('fs:asrlang', h) }, [])
+  if (PHONE) return <p className="text-[13px] text-dim mb-2.5">The phone app listens in English. Hindi and Kannada can be typed.</p>
   return (
     <div className="flex flex-wrap items-center gap-2 mb-2.5">
       <span className="text-[13px] text-dim flex items-center gap-1.5"><Languages size={14} />Listening for</span>
@@ -586,6 +656,7 @@ function LangPicker() {
             className={clsx('h-8 px-3 rounded text-[13.5px]', l === o.k ? 'bg-raise text-ink' : 'text-dim hover:text-ink')}>{o.label}</button>
         ))}
       </div>
+      {l !== 'en' && <p className="w-full text-[13px] text-warn">{l === 'kn' ? 'Kannada speech is experimental and often wrong. Typing is safer.' : 'Speech in this mode is much weaker than English. Check every word, or type.'}</p>}
     </div>
   )
 }

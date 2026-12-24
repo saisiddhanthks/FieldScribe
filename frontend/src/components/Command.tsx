@@ -40,6 +40,7 @@ export function CommandHost({ children }: { children: ReactNode }) {
   // first sign-in on this device for this user → show the tour once
   useEffect(() => {
     if (!user) return
+    if (window.innerWidth < 640) return            // on a phone the tour card would cover the buttons it describes
     const k = `fs_tour_${user.id}`
     try { if (!localStorage.getItem(k)) { setTour(true); localStorage.setItem(k, '1') } } catch { /* storage blocked */ }
   }, [user?.id])

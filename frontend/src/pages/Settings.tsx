@@ -32,7 +32,7 @@ export default function Settings() {
     { k: 'prefs', label: 'Preferences & app', show: true },
   ].filter(t => t.show)
   const loc = useLocation()
-  const [tab, setTab] = useState(() => (typeof location !== 'undefined' && location.hash.slice(1)) || tabs[0].k)
+  const [tab, setTab] = useState(() => (typeof location !== 'undefined' && location.hash.split('#').pop()!.replace(/^\/.*/, '')) || tabs[0].k)
   useEffect(() => { const h = loc.hash.slice(1); if (h && h !== tab) setTab(h) }, [loc.hash])      // links like /settings#voice
   useEffect(() => { history.replaceState(null, '', `#${tab}`) }, [tab])
   const cur = tabs.find(t => t.k === tab) ? tab : tabs[0].k

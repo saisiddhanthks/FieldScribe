@@ -205,6 +205,102 @@ DRUGS: dict[str, dict] = {
         "aliases": ["tetanus toxoid", "tt injection", "tt", "tetanus"],
         "default_route": "IM", "default_unit": "mL", "range": [0.5, 0.5],
     },
+    # Added in v4 so that more of what a 108 kit carries is recognised by name. Ranges are demo review limits like the rest.
+    "Oxytocin": {
+        "rxnorm": None, "class": "Uterotonic",
+        "aliases": ["oxytocin", "pitocin", "syntocinon", "oxytocin injection"],
+        "default_route": "IM", "default_unit": "units", "range": [5, 40], "high_alert": True,
+    },
+    "Misoprostol": {
+        "rxnorm": None, "class": "Uterotonic",
+        "aliases": ["misoprostol", "misoprost", "cytotec"],
+        "default_route": "PO", "default_unit": "mcg", "range": [200, 800],
+    },
+    "Atorvastatin": {
+        "rxnorm": None, "class": "Statin",
+        "aliases": ["atorvastatin", "atorva", "lipitor", "storvas"],
+        "default_route": "PO", "default_unit": "mg", "range": [40, 80],
+    },
+    "Heparin": {
+        "rxnorm": None, "class": "Anticoagulant",
+        "aliases": ["heparin", "unfractionated heparin"],
+        "default_route": "IV", "default_unit": "units", "range": [2500, 10000], "high_alert": True,
+    },
+    "Enoxaparin": {
+        "rxnorm": None, "class": "Anticoagulant",
+        "aliases": ["enoxaparin", "clexane", "lomoh"],
+        "default_route": "SC", "default_unit": "mg", "range": [20, 120], "high_alert": True,
+    },
+    "Phenytoin": {
+        "rxnorm": None, "class": "Anticonvulsant",
+        "aliases": ["phenytoin", "eptoin", "dilantin"],
+        "default_route": "IV", "default_unit": "mg", "range": [100, 1500], "high_alert": True,
+    },
+    "Levetiracetam": {
+        "rxnorm": None, "class": "Anticonvulsant",
+        "aliases": ["levetiracetam", "levipil", "keppra", "levera"],
+        "default_route": "IV", "default_unit": "mg", "range": [500, 4500],
+    },
+    "Lorazepam": {
+        "rxnorm": None, "class": "Benzodiazepine",
+        "aliases": ["lorazepam", "ativan"],
+        "default_route": "IV", "default_unit": "mg", "range": [1, 4], "controlled": True,
+    },
+    "Calcium gluconate": {
+        "rxnorm": None, "class": "Electrolyte",
+        "aliases": ["calcium gluconate", "calcium gluconate injection"],
+        "default_route": "IV", "default_unit": "mL", "range": [10, 30], "high_alert": True,
+    },
+    "Sodium bicarbonate": {
+        "rxnorm": None, "class": "Alkalinising agent",
+        "aliases": ["sodium bicarbonate", "soda bicarb", "sodabicarb", "bicarbonate"],
+        "default_route": "IV", "default_unit": "mL", "range": [50, 100],
+    },
+    "Noradrenaline": {
+        "rxnorm": None, "class": "Vasopressor",
+        "aliases": ["noradrenaline", "norepinephrine", "norad"],
+        "default_route": "IV", "default_unit": "mcg", "range": [2, 30], "high_alert": True,
+    },
+    "Dopamine": {
+        "rxnorm": None, "class": "Vasopressor",
+        "aliases": ["dopamine", "dopamin"],
+        "default_route": "IV", "default_unit": "mg", "range": [200, 400], "high_alert": True,
+    },
+    "Labetalol": {
+        "rxnorm": None, "class": "Beta blocker",
+        "aliases": ["labetalol", "labetolol", "lobet"],
+        "default_route": "IV", "default_unit": "mg", "range": [10, 80],
+    },
+    "Budesonide": {
+        "rxnorm": None, "class": "Inhaled steroid",
+        "aliases": ["budesonide", "budecort"],
+        "default_route": "NEB", "default_unit": "mg", "range": [0.25, 2],
+    },
+    "Ranitidine": {
+        "rxnorm": None, "class": "Acid suppressant",
+        "aliases": ["ranitidine", "rantac", "zinetac"],
+        "default_route": "IV", "default_unit": "mg", "range": [50, 150],
+    },
+    "Mannitol": {
+        "rxnorm": None, "class": "Osmotic diuretic",
+        "aliases": ["mannitol"],
+        "default_route": "IV", "default_unit": "mL", "range": [100, 500],
+    },
+    "Pralidoxime": {
+        "rxnorm": None, "class": "Antidote",
+        "aliases": ["pralidoxime", "pam injection"],
+        "default_route": "IV", "default_unit": "g", "range": [1, 2],
+    },
+    "Anti-snake venom": {
+        "rxnorm": None, "class": "Antivenom",
+        "aliases": ["anti snake venom", "anti-snake venom", "snake antivenom", "asv"],
+        "default_route": "IV", "default_unit": "vials", "range": [8, 20], "high_alert": True,
+    },
+    "Oral glucose": {
+        "rxnorm": None, "class": "Glucose",
+        "aliases": ["oral glucose", "glucose powder", "glucose gel", "glucon d"],
+        "default_route": "PO", "default_unit": "g", "range": [10, 30],
+    },
 }
 
 # Brand/abbreviation aliases that are genuinely ambiguous. When matched, the
@@ -243,6 +339,8 @@ UNITS: dict[str, list[str]] = {
     "units": ["units", "unit", "iu"],
     "puffs": ["puff", "puffs"],
     "tab": ["tab", "tabs", "tablet", "tablets"],
+    "amp": ["amp", "ampoule", "ampoules"],
+    "vials": ["vial", "vials"],
     "mEq": ["meq", "milliequivalent"],
 }
 

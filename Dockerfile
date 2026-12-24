@@ -12,6 +12,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 FIELDSCRIBE_DATA=/data FIELDSCR
 WORKDIR /app
 COPY backend/requirements.txt backend/requirements-asr.txt backend/requirements-hub.txt backend/
 RUN pip install --no-cache-dir -r backend/requirements.txt -r backend/requirements-asr.txt -r backend/requirements-hub.txt
+# speech models go into the image, so a deployed container needs no downloads at run time
+COPY backend/fetch_model.py backend/
+RUN python backend/fetch_model.py
 COPY backend/ backend/
 COPY --from=web /web/dist frontend/dist
 WORKDIR /app/backend

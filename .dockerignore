@@ -7,3 +7,5 @@ frontend/dist
 .venv
 backend/.env
 backend/maps
+mobile/build
+frontend/dist-phone

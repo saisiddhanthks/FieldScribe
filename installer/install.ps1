@@ -1,12 +1,12 @@
 # FieldScribe one-click installer for Windows 10/11.
 # Installs everything FieldScribe needs to run with NO internet afterwards:
 #   Python 3.11 (if missing), the app and its packages, Ollama + a local AI model sized to this laptop,
-#   the Whisper speech model, the offline street map, and Desktop / Start-menu shortcuts.
+#   the speech models (MedASR, noise filter, voice isolation, Whisper), the offline street map, and Desktop / Start-menu shortcuts.
 # Safe to run again: it upgrades the app and skips anything already done. Your records and keys are kept.
 param(
     [switch]$NoAI,          # skip Ollama and the local AI model
     [switch]$NoMap,         # skip the offline street map
-    [string]$Speech = "",   # Whisper model: small | base (default: picked from memory); large-v3-turbo only on request
+    [string]$Speech = "",   # Whisper for Hindi/Kannada: small | base | large-v3-turbo | none (default: small on Full, none on Lite)
     [string]$AIModel = ""   # qwen2.5:1.5b | qwen2.5:3b (default: picked from memory); qwen2.5:7b only on request
 )
 $ErrorActionPreference = "Stop"
@@ -21,7 +21,7 @@ $edFile = Join-Path $Src "edition.txt"
 if (Test-Path $edFile) { $Edition = (Get-Content $edFile -Raw).Trim().ToLower() }
 if ($Edition -eq "lite") {
     if (-not $PSBoundParameters.ContainsKey("NoAI")) { $NoAI = $true }
-    if (-not $Speech) { $Speech = "base" }
+    if (-not $Speech) { $Speech = "none" }
 }
 $Dest = Join-Path $env:LOCALAPPDATA "Programs\FieldScribe"
 $Log = Join-Path $env:TEMP "fieldscribe-install.log"
@@ -45,7 +45,7 @@ Write-Host ""
 Write-Host ("  FieldScribe installer ({0} edition)" -f $Edition) -ForegroundColor White
 Write-Host "  Offline voice-to-record for 108 ambulance crews" -ForegroundColor Gray
 Write-Host ("  This laptop: {0} GB memory, {1} GB free disk. Installing to {2}" -f $ramGB, $freeGB, $Dest) -ForegroundColor Gray
-if ($Edition -eq "lite") { Note "Lite: essentials only, about 0.6 GB installed. Copilot uses Gemini online and the built-in protocol engine offline." }
+if ($Edition -eq "lite") { Note "Lite: essentials only, about 0.7 GB installed. Copilot uses Gemini online and the built-in protocol engine offline." }
 elseif ($freeGB -lt 8) { Warn "Less than 8 GB free disk. The AI and speech models need about 3-7 GB." }
 
 # ------------------------------------------------------------------ 1. copy the app
@@ -143,19 +143,23 @@ else {
     } else { Warn "Ollama isn't available. Install it later from ollama.com, then use Settings -> Offline AI." }
 }
 
-# ------------------------------------------------------------------ 5. Whisper
-Step 5 $StepTotal "Speech recognition model (Whisper, runs offline)"
+# ------------------------------------------------------------------ 5. speech
+Step 5 $StepTotal "Speech recognition, noise filter and voice isolation (offline)"
 if (-not $Speech) { if ($ramGB -ge 6) { $Speech = "small" } else { $Speech = "base" } }
-$mdir = Join-Path $Dest "backend\models\$Speech"
-if ((Test-Path $mdir) -and (Get-ChildItem $mdir -ErrorAction SilentlyContinue)) { Ok "$Speech already downloaded" }
-else {
-    Note "Downloading Whisper $Speech (about 0.15-0.5 GB)..."
-    Push-Location (Join-Path $Dest "backend")
-    & $venvPy fetch_model.py $Speech
-    $rc = $LASTEXITCODE
-    Pop-Location
-    if ($rc -eq 0) { Ok "Whisper $Speech ready" } else { Warn "Whisper download failed. Run again later; typing still works." }
+Push-Location (Join-Path $Dest "backend")
+Note "Clinical English speech and voice isolation (about 205 MB, one time)..."
+& $venvPy fetch_model.py
+if ($LASTEXITCODE -eq 0) { Ok "Clinical speech ready" } else { Warn "Speech model download failed. Run this installer again later; typing still works." }
+if ($Speech -ne "none") {
+    $mdir = Join-Path $Dest "backend\models\$Speech"
+    if ((Test-Path $mdir) -and (Get-ChildItem $mdir -ErrorAction SilentlyContinue)) { Ok "Whisper $Speech (Hindi, Kannada) already downloaded" }
+    else {
+        Note "Whisper $Speech for the Hindi and Kannada options (about 0.15-0.5 GB)..."
+        & $venvPy fetch_model.py $Speech
+        if ($LASTEXITCODE -eq 0) { Ok "Whisper $Speech ready" } else { Warn "Whisper download failed. English dictation is not affected." }
+    }
 }
+Pop-Location
 
 # ------------------------------------------------------------------ 6. map
 Step 6 $StepTotal "Offline street map (Bengaluru)"

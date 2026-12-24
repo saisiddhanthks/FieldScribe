@@ -231,7 +231,20 @@ def update_incident(iid: str, data: dict, actor: str = "system", ts: datetime | 
     return get_incident(iid)
 
 
+def unnamed_medicines(entries: list[dict]) -> list[str]:
+    """Doses whose medicine nobody has named yet. They are shown to the crew but can never be signed as they are."""
+    out = []
+    for e in entries:
+        d = (e.get("fields") or {}).get("drug")
+        if e.get("kind") == "medication" and e.get("status") != "rejected" and isinstance(d, dict) and d.get("source") in ("unknown", "model-unknown"):
+            out.append(str(e.get("text") or d.get("value") or "?"))
+    return out
+
+
 def sign_record(iid: str, body: dict, ts: datetime | None = None) -> dict:
+    bad = unnamed_medicines(body.get("entries", []))
+    if bad:
+        raise ValueError(f"Choose the medicine for '{bad[0]}', or reject that entry, before signing.")
     inc = db.q1("SELECT * FROM incidents WHERE id=?", (iid,))
     if not inc:
         raise KeyError(iid)
@@ -448,6 +461,12 @@ def _apply_hub_edits(h, changed_here: dict[str, set]) -> int:
     if conflicts:
         db.set_setting("sync_conflicts", str(int(db.setting("sync_conflicts", "0") or 0) + conflicts))
     return conflicts
+
+
+def autosync_step() -> None:
+    """One round for devices without background threads (the phone app calls this on a timer)."""
+    if is_online() and db.q1("SELECT 1 x FROM outbox WHERE status='queued' LIMIT 1"):
+        run_sync()
 
 
 def start_autosync(every: float = 3.0) -> None:

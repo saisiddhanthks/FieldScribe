@@ -3,8 +3,8 @@
 export type AsrLang = 'en' | 'hi' | 'kn' | 'auto'
 export const ASR_LANGS: { k: AsrLang; label: string; short: string; hint: string }[] = [
   { k: 'en', label: 'English', short: 'EN', hint: 'English handover' },
-  { k: 'hi', label: 'हिंदी + English', short: 'हिं', hint: 'Hindi mixed with English drug names' },
-  { k: 'kn', label: 'ಕನ್ನಡ + English', short: 'ಕನ್ನ', hint: 'Kannada mixed with English drug names' },
+  { k: 'hi', label: 'हिंदी + English', short: 'हिं', hint: 'Hindi mixed with English drug names. Weaker than English: check every word' },
+  { k: 'kn', label: 'ಕನ್ನಡ + English', short: 'ಕನ್ನ', hint: 'Experimental: Kannada speech is often wrong. Typing is safer' },
   { k: 'auto', label: 'Detect', short: 'Auto', hint: 'Let Whisper detect the language' },
 ]
 const KEY = 'fs_asr_lang'

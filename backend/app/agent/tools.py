@@ -213,6 +213,9 @@ def log_care(iid: str, statement: str, ack: bool, ctx: dict) -> dict:
         why = "Only questions or plans, nothing reported as done." if original.strip() and not statement.strip() else \
             "No medication, procedure or vital sign recognised in the statement. Ask the EMT to restate drug, dose and route."
         return {"logged": False, "reason": why}
+    unnamed = services.unnamed_medicines(r["entities"])
+    if unnamed:
+        return {"logged": False, "reason": f"I heard a dose but not which medicine ('{unnamed[0]}'), so nothing was logged. Say it again with the medicine's name."}
     repeats = [e for e in r["entities"] if e.get("already_logged")]
     r["entities"] = [e for e in r["entities"] if not e.get("already_logged")]
     if repeats and not r["entities"] and not r["vitals"]:

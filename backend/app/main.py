@@ -23,7 +23,7 @@ from .agent import agent as copilot, protocols as protocol_cards  # noqa: E402
 from .nlp import lexicon as L
 from .nlp.ner import extract
 
-app = FastAPI(title="FieldScribe API", version="3.0.0",
+app = FastAPI(title="FieldScribe API", version="4.0.0",
               description="Offline voice-to-structured clinical record generator for first responders.")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 app.add_middleware(GZipMiddleware, minimum_size=2048)
@@ -315,7 +315,7 @@ def _tn_status():
 def system():
     return {
         "version": app.version, "python": platform.python_version(), "platform": platform.platform(),
-        "asr": asr.status(), "transformer_ner": _tn_status(), "ner": {"engine": "fieldscribe-hybrid-ner 2.2", "drugs": len(L.DRUGS), "procedures": len(L.PROCEDURES),
+        "asr": asr.status(), "transformer_ner": _tn_status(), "ner": {"engine": "fieldscribe-hybrid-ner 4.0", "drugs": len(L.DRUGS), "procedures": len(L.PROCEDURES),
                                      "aliases": sum(len(d["aliases"]) for d in L.DRUGS.values())},
         "device_key": {"key_id": audit.key_id(), "public_key": audit.public_key_b64(), "algorithm": "Ed25519"},
         "online": services.is_online(), "db": str(db.DB_PATH.name),
@@ -358,9 +358,33 @@ def _voice_roster(speakers: str | None) -> dict:
     return voiceid.prints_for(ids)
 
 
+PHONE_HEAR = None
+
+
+def asr_pipeline(audio, language: str, noise: str, locked: bool, speakers: str, strictness: str) -> dict:
+    """Voice ID (who), then noise filtering and isolation, then recognition."""
+    from . import isolate, voiceid
+    lock, sample = None, None
+    if locked and voiceid.available():
+        prints = _voice_roster(speakers)
+        if not prints:
+            raise HTTPException(409, "Voice lock is on but no voice ID is enrolled for you. Enrol in Settings > Voice ID, or switch the lock off.")
+        f = voiceid.filter_speakers(audio, prints, strictness if strictness in voiceid.STRICTNESS else "normal")
+        lock = {k: f.get(k) for k in ("segments", "voices", "kept_s", "dropped_s", "speech_s", "snr_db", "noise_profile", "fallback", "ms")}
+        lock["speakers"] = list(prints)
+        if isolate.available() and f["kept_s"] > 0:
+            sample = voiceid.best_sample(audio, prints)     # isolation follows the crew's voice, not merely the loudest one
+        audio = f["audio"]
+    try:
+        r = asr.transcribe_audio(audio, None if language == "auto" else language, noise, sample)
+    except Exception as e:
+        raise HTTPException(500, f"Speech recognition failed: {e}")
+    return {**r, "_lock": lock}
+
+
 @app.post("/api/asr")
 async def api_asr(file: UploadFile = File(...), language: str = Form("en"), voice_lock: str = Form("0"),
-                  speakers: str = Form(""), strictness: str = Form("normal")):
+                  speakers: str = Form(""), strictness: str = Form("normal"), noise: str = Form("auto")):
     from . import voiceid
     data = await file.read()
     if not data:
@@ -370,23 +394,17 @@ async def api_asr(file: UploadFile = File(...), language: str = Form("en"), voic
         audio = voiceid.decode(data, suffix)
     except Exception as e:
         raise HTTPException(400, f"Could not read the recording ({e}). Try again; if it keeps failing, check Settings > Microphone.")
-    lock = None
-    if voice_lock == "1" and voiceid.available():
-        prints = _voice_roster(speakers)
-        if not prints:
-            raise HTTPException(409, "Voice lock is on but no voice ID is enrolled for you. Enrol in Settings > Voice ID, or switch the lock off.")
-        f = voiceid.filter_speakers(audio, prints, strictness if strictness in voiceid.STRICTNESS else "normal")
-        lock = {k: f.get(k) for k in ("segments", "voices", "kept_s", "dropped_s", "speech_s", "snr_db", "noise_profile", "fallback", "ms")}
-        lock["speakers"] = list(prints)
-        audio = f["audio"]
-    if not asr.AVAILABLE:
-        raise HTTPException(503, "Offline ASR engine not installed. pip install faster-whisper, then restart.")
     if language not in asr.LANGS:
         language = "en"
-    try:
-        r = asr.transcribe_audio(audio, None if language == "auto" else language)
-    except Exception as e:
-        raise HTTPException(500, f"ASR failed: {e}")
+    if noise not in ("auto", "on", "off"):
+        noise = "auto"
+    if not asr.ready(language):
+        raise HTTPException(503, "The speech model for this language is not installed. Run the FieldScribe installer again, or type the handover.")
+    if PHONE_HEAR:                                         # inside the phone app the models run in the browser engine
+        r = await PHONE_HEAR(audio, language, noise, voice_lock == "1", speakers, strictness)
+    else:
+        r = asr_pipeline(audio, language, noise, voice_lock == "1", speakers, strictness)
+    lock = r.pop("_lock", None)
     if lock is not None:
         r["voice_lock"] = lock
     if r.get("text"):
@@ -470,10 +488,14 @@ def voice_delete(uid: str):
 
 @app.post("/api/asr/warmup")
 def asr_warmup():
-    if not asr.AVAILABLE:
-        raise HTTPException(503, "faster-whisper not installed")
+    if not asr.ready():
+        raise HTTPException(503, "No speech model is installed")
     t0 = time.perf_counter()
-    asr._load()
+    if asr.clinical():
+        from . import medasr
+        medasr._load()
+    else:
+        asr._load()
     return {"loaded": True, "seconds": round(time.perf_counter() - t0, 2), **asr.status()}
 
 
@@ -692,6 +714,8 @@ def sign(iid: str, body: RecordIn):
         d = body.model_dump()
         d["signer"] = auth.current()["name"] if auth.enabled() else (d.get("signer") or None)
         return services.sign_record(iid, d)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
     except KeyError:
         raise HTTPException(404, "incident not found")
 

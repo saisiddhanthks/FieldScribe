@@ -5,7 +5,46 @@ Team RCB · Virtusa hackathon · Stage 2 working prototype
 
 An EMT dictates on scene ("gave ecosprin 300 mg chewed at 10:42, RL 500 ml iv…"). FieldScribe transcribes it on the device, extracts every drug, dose, unit, route, time, procedure and vital, runs protocol safety checks, and lets the EMT confirm and sign. The record is appended to a hash-chained, Ed25519-signed audit ledger and exported as a FHIR R4 bundle and an ATMIST handover PDF, all with no network. When signal returns, the outbox syncs to the ED hub.
 
-### What's new in v3.0
+## Get it
+
+| Device | Download | How |
+|---|---|---|
+| **Windows laptop** | [Source code (zip)](https://github.com/saisiddhanthks/FieldScribe/archive/refs/tags/v4.0.zip) | Extract, run `Install FieldScribe.bat` |
+| **Android phone** (10 or later) | [FieldScribe-Android.apk](https://github.com/saisiddhanthks/FieldScribe/releases/download/v4.0/FieldScribe-Android.apk) (180 MB) | Open the file, allow the install. Works offline from the first start |
+| **iPhone / iPad** (iOS 18.6 or later) | [saisiddhanthks.github.io/FieldScribe](https://saisiddhanthks.github.io/FieldScribe/) | Open in **Safari** on Wi-Fi (about 200 MB), then **Share → Add to Home Screen**. After that it works offline |
+| **Server** | this repository | `docker compose up --build` |
+
+The phone apps are the whole FieldScribe, not a viewer: the same Python backend, database, ledger and speech model run **inside the phone**. An iPhone app file (.ipa) can only be installed when it is signed with a paid Apple Developer account, so iPhones use the home-screen app.
+
+### What's new in v4.0
+
+| | |
+|---|---|
+| **Dictation reaches the record** | Up to v3, most of what was *spoken* never became an entry: the recogniser wrote "Dye's up and 5mg" or "one forty over ninety" and the extractor dropped it or read 41/90. A new tokeniser (`backend/app/nlp/voicetext.py`) reads spoken numbers, clock times, spelled letters, units and routes, and matches medicines by sound. **Capture** shows every token and what it was taken as. |
+| **No dose is dropped silently** | A dose with an unrecognised medicine is shown as "Not recognised" with suggestions, and the record cannot be signed until the crew names it or rejects it. |
+| **A clinical speech model** | English dictation uses **MedASR** (Google, 105M parameters, 154 MB) with our own decoder that knows the drug list. Numbers it nearly heard differently are shown for checking. |
+| **Noise filtering** | In a noisy scene the recording is read as it is, through a noise filter (**GTCRN**, for sirens and engines) and through voice isolation (**VoxLock**, for crowds), and the most certain reading is kept. |
+| **Phone apps** | Android and iPhone, fully offline. |
+| **Deployable** | The Docker image contains the speech models, so a server needs no downloads at run time. |
+| **19 more medicines** | Oxytocin, lorazepam, phenytoin, labetalol, calcium gluconate, antivenom and others. |
+
+**Measured on 24 dictations written after the rules were finished, read by voices not used in development (25 Dec 2026).** Score: drug, dose, unit, route, time and vital values that reached the record correctly, out of 133.
+
+| Scene | v3.0 | v4.0 |
+|---|---|---|
+| Quiet | 40 (30%) | **122 (92%)** |
+| Crowd, moderate (10 dB) | 41 (31%) | **108 (81%)** |
+| Crowd, loud (5 dB) | 28 (21%) | **96 (72%)** |
+| Siren and engine, loud (5 dB) | 43 (32%) | **100 (75%)** |
+| Siren and engine, as loud as the voice (0 dB) | 43 (32%) | **95 (71%)** |
+| Medicines lost without any sign, all scenes | 89 of 130 | **5 of 130** |
+| Wrong medicine shown without a warning, all scenes | 0 | **0** |
+
+Numbers can still be misheard: 3 of the 338 numbers v4.0 wrote down were wrong (one was a dose of 5 instead of 50, under the loudest siren), and only 1 of the 3 was flagged. The crew must read every dose and time before signing.
+
+These are **computer-generated voices and noise**, not ambulance recordings. v3 was run with the same Whisper small weights but without its vocabulary prompt, so its real figure may be somewhat better. In loud noise about a quarter of the details are still missed: check every entry before signing.
+
+### Added in v3.0
 
 | | |
 |---|---|
@@ -26,18 +65,18 @@ An EMT dictates on scene ("gave ecosprin 300 mg chewed at 10:42, RL 500 ml iv…
 
 ## 0. Install as a desktop app (Windows 10/11, one click)
 
-There are two downloads. Both run the same app and keep every record signed, encrypted and offline-capable.
+There are two editions (`edition.txt` says which; the source zip is Full). Both run the same app and keep every record signed, encrypted and offline-capable.
 
 | | **FieldScribe Lite** | **FieldScribe Full** |
 |---|---|---|
 | For | older or 4–8 GB laptops, quick demos, slow internet | the complete experience |
-| Speech (offline Whisper) | `base` (145 MB), clear English dictation | `small` int8 (~480 MB on disk, ~250 MB in memory), Hindi and Kannada too |
+| Speech (offline) | MedASR clinical English, noise filter, voice isolation (~235 MB) | the same, plus Whisper `small` (~480 MB) for the weaker Hindi and Kannada options |
 | Copilot | Gemini online, built-in protocol engine offline | + **local AI (Ollama)** that works fully offline |
 | ED hub | built-in hub | + PostgreSQL driver |
-| Download / installed | ~0.3 GB / ~0.6 GB | ~3–7 GB / ~5–8 GB |
+| Download / installed | ~0.35 GB / ~0.7 GB | ~3–7 GB / ~5–8 GB |
 | Source code, tests, Docker | not included | included |
 
-Upgrade any time: run the Full installer over Lite, and records, keys and PINs are kept. Lite options: `Install FieldScribe.bat -Speech small` for better speech (480 MB), `-NoAI:$false` to add the local AI.
+Upgrade any time: run the Full installer over Lite, and records, keys and PINs are kept. Lite options: `Install FieldScribe.bat -Speech small` adds Hindi and Kannada speech (480 MB), `-NoAI:$false` to add the local AI.
 
 1. Extract `FieldScribe.zip` anywhere.
 2. Double-click **`Install FieldScribe.bat`**.
@@ -50,7 +89,7 @@ The installer (`installer/install.ps1`) does everything, and it's safe to run ag
 | Python | uses Python 3.11–3.13 if present, otherwise installs 3.11 for this user (no admin) |
 | Packages | private environment with SQLCipher, faster-whisper and the PostgreSQL driver |
 | Offline AI | installs **Ollama** and downloads a light Qwen 2.5 model: 1.5B (~1 GB) by default, 3B (~1.9 GB) at ≥15 GB RAM. 7B only with `-AIModel qwen2.5:7b` |
-| Speech | Whisper `small` at ≥6 GB RAM, `base` below that. `-Speech large-v3-turbo` if you want the heavy model |
+| Speech | MedASR, noise filter and voice isolation for English. Whisper `small` (≥6 GB RAM) or `base` for Hindi and Kannada; `-Speech large-v3-turbo` for a stronger one, `-Speech none` to skip |
 | Map | Bengaluru roads for offline routing |
 | Shortcuts | **FieldScribe** on the Desktop and Start menu, plus tablet mode and Uninstall |
 
@@ -89,21 +128,20 @@ python run.py
 
 macOS/Linux shortcut: `./run_mac_linux.sh`
 
-### Offline voice (Whisper)
+### Offline voice
 
 Typing works out of the box. For voice:
 
 ```bash
 pip install -r backend/requirements-asr.txt
-cd backend
-python fetch_model.py small     # one-time ~480 MB download; use "base" (~145 MB) on slower laptops
-cd ..
-python run.py                   # picks up backend/models/small automatically
+python backend/fetch_model.py          # MedASR and voice isolation, ~205 MB, checked by SHA-256
+python backend/fetch_model.py small    # optional: Whisper for Hindi and Kannada, ~480 MB
+python run.py
 ```
 
-**Model sizes.** `small` int8 is the default balance of accuracy and speed on a laptop CPU; `base` is the lite option. The clinical vocabulary prompt and the fuzzy drug lexicon recover most mis-heard drug names, so the large models add little for short dictations. `large-v3-turbo` (~1.6 GB) still works if you download it and set `FIELDSCRIBE_ASR_MODEL`; `run.py` prefers the lighter models when several are present.
+After that the machine can stay in airplane mode. On **Capture** choose **Voice → Start dictation**, speak, and press **Stop**.
 
-After that one download, the machine can stay in airplane mode. On the **Capture** page choose **Voice → Start dictation**, speak, and press **Stop**. The first transcription loads the model (10–30 s). After that it runs faster than real time on a laptop CPU.
+**From voice to record:** voice ID (who) → noise filter and isolation → MedASR → drug-aware decoding → tokeniser → extraction → safety review → crew confirms. The note under the recorder says how noisy it was, which filter was used and which numbers to check.
 
 **If the microphone doesn't work in the desktop window:** start FieldScribe from its desktop icon (the launcher re-allows the microphone for its own window every time). If it is still blocked, **Settings → Microphone** shows why: usually Windows' *Privacy & security → Microphone* switches ("Let desktop apps access your microphone"). The button there opens that Windows page.
 
@@ -113,7 +151,7 @@ Like "Hey Siri" recognising its owner, FieldScribe can listen only to the people
 
 1. Each EMT: **Settings → Voice ID**, read three phrases (~20 s). FieldScribe stores a 256-number voiceprint in the encrypted database, never the recording; the ledger records only its fingerprint.
 2. On **Capture**, *Voice lock* is on once you're enrolled. Add your crew partner as a chip if they dictate too.
-3. Dictate anywhere. Before Whisper runs, the recording is cut into 1.6 s windows, grouped by voice, and only the enrolled crew's stretches are kept. The strip under the recorder shows who spoke when, what was kept and what was dropped.
+3. Dictate anywhere. Before recognition, the recording is cut into 1.6 s windows, grouped by voice, and only the enrolled crew's stretches are kept. The strip under the recorder shows who spoke when, what was kept and what was dropped.
 4. With spoken read-back on, the "confirm" that signs a record must be in the signer's own voice: a bystander saying "yes" can't sign.
 
 How it works: the GE2E speaker encoder (3-layer LSTM, 256-d; weights from Resemblyzer, Apache-2.0) ported to plain numpy (2.6 MB, no PyTorch; output identical to the PyTorch model to 1e-6). Enrolment also prepares voiceprints for 20/15/10/5 dB crowd noise, and the decision is made per voice (all windows of one voice together), so the crew member nearest the microphone still stands out when the crowd lowers every score. Measured on a real two-person recording with four-voice crowd babble added: the other speaker was kept ≤7% of the time at every noise level; the enrolled speaker was kept 71% clean and about 50% at 10 dB crowd noise (turn edges are trimmed). Below ~5 dB the voices can't be told apart: nothing is dropped and the screen says so, so dictation is never silently lost. *Strict / Normal / Relaxed* moves the bar. These are lab numbers: measure it on your own crews' recordings before relying on it.
@@ -126,9 +164,9 @@ Say it the way you'd hand over: "known case of diabetes and hypertension on metf
 * It is merged across the call, sealed in the signed record, shown on Capture, the incident, the ED handover, the PDF and in FHIR (`Condition`, `MedicationStatement`). Anything said outside a record can be noted (or corrected, with a reason) on the incident page; each change is a ledger block.
 * The safety review uses it: nitrates after sildenafil/tadalafil (critical), aspirin/clopidogrel already taken before arrival, beta-blockers or NSAIDs in asthma/COPD, trauma or antiplatelets on an anticoagulant, fluid boluses in heart failure or kidney disease, NSAIDs/tramadol in pregnancy, a known diabetic with altered consciousness and no GRBS.
 
-### Hindi and Kannada dictation
+### Hindi and Kannada
 
-108 crews in Karnataka hand over in a mix of Kannada, Hindi and English ("ede novu, 60 varshada gandasu, aspirin 300 mg kottiddini"). On **Capture**, choose what Whisper listens for: **English**, **हिंदी + English**, **ಕನ್ನಡ + English** or **Detect** (also under Settings → Preferences). Hindi and Kannada modes give Whisper a prompt written the way crews speak, so drug names and numbers usually stay in English letters.
+**Typed** Hindi, Kannada, Hinglish and Kanglish work well. **Spoken** Hindi and Kannada are experimental: Whisper `small` gets about 38% of Hindi words and nearly all Kannada words wrong in [its own paper](https://arxiv.org/abs/2212.04356) (FLEURS test), which earlier versions of this README did not say. The screen warns about it. The phone apps listen in English only.
 
 Before extraction, an on-device language layer (`backend/app/nlp/indic.py`, no model, no network):
 
@@ -136,7 +174,7 @@ Before extraction, an on-device language layer (`backend/app/nlp/indic.py`, no m
 2. matches drug names Whisper spelled in Indian scripts to the lexicon by consonant skeleton (ಪ್ಯಾರಸಿಟಮಾಲ್ → *pyarasitamal* → paracetamol),
 3. maps about 330 clinical phrases, numbers and grammar words to clinical English (*seene mein dard* → chest pain, *teen sau* → 300, *munnooru* → 300, *kottiddini* → given, *nas mein* → IV, *nalige kelage* → sublingual).
 
-Plain English passes through untouched. A text only counts as Hindi or Kannada when it has at least one unambiguous Hindi or Kannada word. Capture shows which phrases were mapped. **Model lab → Hindi and Kannada dictation** measures it on 40 development sentences and **24 held-out sentences written after the layer was finished**. On the held-out set, medication F1 is **92% vs 65%** for the English-only engine, and age and sex detection is **92% vs 4%**. The misses are shown sentence by sentence. These are hand-written test sentences, so real accuracy has to be measured on recorded crew audio.
+Plain English passes through untouched. A text only counts as Hindi or Kannada when it has at least one unambiguous Hindi or Kannada word. Capture shows which phrases were mapped. **Model lab → Hindi and Kannada dictation** measures it on 40 development sentences and **24 held-out sentences written after the layer was finished**. On the held-out set, medication F1 is **92% vs 65%** for the English-only engine, and age and sex detection is **92% vs 4%**. The misses are shown sentence by sentence. These are hand-written test sentences, typed, not spoken, so they say nothing about speech accuracy.
 
 ### Login, roles and encryption
 
@@ -325,9 +363,9 @@ cd backend && python -m pytest -q
 
 ```
  Mic / keyboard ─► Offline ASR ─► Normaliser ─► Hybrid clinical NER ─► Safety engine ─► EMT review & sign
-                  faster-whisper  Hinglish,      lexicon + fuzzy         allergy, range,       │
-                  int8 + clinical  spoken nums,  (rapidfuzz) + clause    duplicate, high-alert, ▼
-                  vocab prompt     times         attachment + negation   paediatric, units   SQLite (WAL)
+   voice ID,      MedASR +        tokeniser:     lexicon + fuzzy         allergy, range,       │
+   noise filter,  drug-aware      numbers, times, + sound + clause       duplicate, high-alert, ▼
+   isolation      decoding        letters, routes attachment + negation  paediatric, units   SQLite (WAL)
                                                                                                 │
              ┌──────────────────────────┬───────────────────────┬─────────────────────────────┤
              ▼                          ▼                       ▼                             ▼
@@ -338,8 +376,11 @@ cd backend && python -m pytest -q
 
 | Layer | Tech |
 |---|---|
-| ASR | faster-whisper (CTranslate2) Whisper-small int8, VAD filter, clinical vocabulary prompt |
-| NER | Rule + lexicon + fuzzy engine (36 drugs / 160+ aliases incl. Indian brands, 16 procedures, code-mixed verbs) merged with a fine-tuned **DistilBERT** token classifier (BIO: DRUG, DOSE, UNIT, ROUTE, TIME, PROC, NEG); per-field confidence + evidence trail |
+| Noise | GTCRN noise filter (48k parameters), VoxLock voice isolation, and a chooser that keeps the reading the recogniser is surest of |
+| ASR | MedASR 105M CTC int8 on onnxruntime, prefix beam search with a formulary trie in numpy; Whisper small for Hindi and Kannada |
+| Tokeniser | Spoken numbers, clock times, spelled letters, units, routes; phonetic medicine matching with dose plausibility; unexplained doses are always shown |
+| Phone apps | The same FastAPI backend on Pyodide (WebAssembly), MedASR on onnxruntime-web, storage in IndexedDB; Android WebView package and installable web app |
+| NER | Rule + lexicon + fuzzy engine (55 drugs / 210+ aliases incl. Indian brands, 16 procedures, code-mixed verbs) merged with a fine-tuned **DistilBERT** token classifier (BIO: DRUG, DOSE, UNIT, ROUTE, TIME, PROC, NEG); per-field confidence + evidence trail |
 | Safety | Demo reference ranges, ×10 unit errors, allergy conflicts, duplicates across the incident, high-alert/controlled, paediatric, ambiguous brands never auto-resolved |
 | Records | FastAPI + SQLite, FHIR R4 (MedicationAdministration, Procedure, Observation, AllergyIntolerance, Encounter, Provenance) |
 | Audit | Canonical-JSON SHA-256 chain (header v2 seals the signer), Ed25519 signatures (`cryptography`), sequence-gap check, signed head checkpoint outside the database (catches cut-off tails), full replay verification on the server and in the browser (WebCrypto) |
@@ -351,13 +392,14 @@ cd backend && python -m pytest -q
 
 ## 4. API (selected)
 
-`POST /api/extract` · `POST /api/asr` (form fields `voice_lock`, `speakers`, `strictness`) · `GET /api/voice/status` · `POST /api/voice/enroll` · `POST /api/voice/verify` · `POST /api/incidents/{id}/history` · `GET /api/device/mic` · `GET/POST /api/incidents` · `POST /api/incidents/{id}/records` (sign) · `GET /api/incidents/{id}/fhir` · `GET /api/incidents/{id}/pdf` · `POST /api/incidents/{id}/handover` · `GET /api/ledger/verify?detail=true` · `POST /api/ledger/tamper?mode=edit|rehash|signer|delete|truncate` · `POST /api/ledger/restore` · `GET /api/sync` · `POST /api/settings/online` · `GET /api/eval` · `GET /api/lexicon` · `POST /api/agent/chat` · `POST /api/agent/confirm` · `GET /api/agent/status`. Full interactive docs at `/docs`.
+`POST /api/extract` · `POST /api/asr` (form fields `voice_lock`, `speakers`, `strictness`, `noise`) · `GET /api/voice/status` · `POST /api/voice/enroll` · `POST /api/voice/verify` · `POST /api/incidents/{id}/history` · `GET /api/device/mic` · `GET/POST /api/incidents` · `POST /api/incidents/{id}/records` (sign) · `GET /api/incidents/{id}/fhir` · `GET /api/incidents/{id}/pdf` · `POST /api/incidents/{id}/handover` · `GET /api/ledger/verify?detail=true` · `POST /api/ledger/tamper?mode=edit|rehash|signer|delete|truncate` · `POST /api/ledger/restore` · `GET /api/sync` · `POST /api/settings/online` · `GET /api/eval` · `GET /api/lexicon` · `POST /api/agent/chat` · `POST /api/agent/confirm` · `GET /api/agent/status`. Full interactive docs at `/docs`.
 
 ## 5. Configuration
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `FIELDSCRIBE_ASR_MODEL` | `small` | `tiny`/`base`/`small`/`medium` or a local model folder |
+| `FIELDSCRIBE_ASR_MODEL` | `small` | Whisper for Hindi and Kannada: `base`/`small`/`medium` or a local folder |
+| `FIELDSCRIBE_DRUG_BOOST` | `0.8` | How strongly decoding prefers the drug list |
 | `FIELDSCRIBE_ASR_COMPUTE` | `int8` | CTranslate2 compute type |
 | `FIELDSCRIBE_DATA` | `backend/data` | SQLite DB and device key location |
 | `FIELDSCRIBE_AUTOSEED` | `1` | Seed demo incidents on an empty DB |
@@ -365,8 +407,17 @@ cd backend && python -m pytest -q
 
 Reset the demo any time from **Sync & device → Reset demo data**.
 
+### Building the phone apps
+
+`mobile/build.py` assembles the web part and `mobile/android/build.sh` packages and signs the APK (Ubuntu's own Android tools are enough). Each file says what it needs.
+
 ## 6. Honest limits
 
+- **Prototype, not a medical device.** No doctor has approved the triage limits, dose ranges or safety rules. Do not use it on real patients.
+- Speech accuracy was measured on computer-generated voices and noise only, never on real crews.
+- The phone apps were tested in a phone-sized Chromium browser, not on physical Android or iPhone hardware.
+- The phone apps do not send records to a hospital hub yet. Records stay on the phone (in the app's private storage, without SQLCipher) and are handed over by PDF or QR code. Deleting the app deletes them.
+- MedASR is provided under Google's [Health AI Developer Foundations terms](https://developers.google.com/health-ai-developer-foundations/terms), which apply to everyone who uses or passes on FieldScribe. Other parts are listed in `THIRD_PARTY_NOTICES.txt`.
 - All data is synthetic. No real PHI is used.
 - Dose reference ranges are demo values that raise review flags only. They are not clinical guidance; a deployment loads its state 108 / medical-director protocol.
 - RxNorm codes are ingredient-level RXCUIs. Entries shown as *verify* and local `FS-PROC` codes must be mapped by a terminology service before production.
