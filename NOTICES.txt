@@ -1,0 +1,17 @@
+FieldScribe: third-party parts (laptop, server and phone apps)
+
+MedASR (speech recognition) is provided under and subject to the Health AI Developer Foundations Terms of Use found at
+https://developers.google.com/health-ai-developer-foundations/terms
+Those terms, including the use restrictions in section 3.2 and the Prohibited Use Policy, apply to everyone who uses or passes on this app.
+The int8 ONNX conversion was made by the sherpa-onnx project (https://github.com/k2-fsa/sherpa-onnx). It is only split into parts here.
+
+VoxLock (voice isolation, laptop only), Arbaz Siddiqui, Apache-2.0, https://github.com/arbazsiddiqui/voxlock
+Whisper (Hindi and Kannada options, laptop only), OpenAI, MIT licence
+GTCRN (noise filter), Xiaobin Rong, MIT licence, https://github.com/Xiaobin-Rong/gtcrn
+Resemblyzer / GE2E speaker encoder (voice ID), Apache-2.0, https://github.com/resemble-ai/Resemblyzer
+Pyodide, MPL-2.0, https://github.com/pyodide/pyodide . Python, PSF licence.
+onnxruntime-web, MIT licence, https://github.com/microsoft/onnxruntime
+NumPy (BSD), Pydantic (MIT), FastAPI (MIT), Starlette (BSD), cryptography (Apache-2.0 / BSD), Pillow (MIT-CMU), ReportLab (BSD), qrcode (BSD),
+RapidFuzz (MIT), React (MIT), Leaflet (BSD), Recharts (MIT), Lucide (ISC), Barlow and JetBrains Mono fonts (OFL).
+
+FieldScribe is a prototype. It is not a medical device and must not be used on real patients.
