@@ -4,6 +4,7 @@ import * as ort from './ort/ort.wasm.min.mjs'
 
 const PACKAGES = ["httpx", "numpy", "pydantic", "fastapi", "cryptography", "pillow", "typing-inspection", "annotated-doc"]
 const MODEL_PARTS = ["medasr.0.bin", "medasr.1.bin", "medasr.2.bin", "medasr.3.bin"]
+const MODEL_SHA = {"medasr.0.bin": "22c663f1fdabeab7092fd82865d4d4eb8811d364f49390d303efd116d30c185e", "medasr.1.bin": "85b4219bca0e7dae9df90658459ef7c00da19c4d60c55b37b0c97d0439a4d1ce", "medasr.2.bin": "0f755b2461ca1399c93c0cf5200411ae4cdf06e13573a99e686684fbf77678b5", "medasr.3.bin": "aa2d5f3088833d883dd46236f6f13e369b886f9e84c8aabc7e2dcde49c8b6deb"}
 let py, call, saveTimer = 0, medasr = null, gtcrn = null
 const say = (step, part) => postMessage({ t: 'progress', step, part })
 const get = async u => { const r = await fetch(u); if (!r.ok) throw new Error(`${u}: ${r.status}`); return new Uint8Array(await r.arrayBuffer()) }
@@ -15,10 +16,27 @@ ort.env.wasm.numThreads = 1
 ort.env.wasm.wasmPaths = new URL('./ort/', import.meta.url).href
 ort.env.logLevel = 'error'
 
-async function session(parts, note) {
+// A speech model part: inside the app if it was packaged, otherwise downloaded once, checked, and kept on the phone.
+const REMOTE = 'https://raw.githubusercontent.com/saisiddhanthks/FieldScribe/gh-pages/models/'
+const hex = b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('')
+async function part(p) {
+  const local = await fetch(new URL('./models/' + p, import.meta.url)).catch(() => null)
+  if (local?.ok) return new Uint8Array(await local.arrayBuffer())
+  const store = await caches.open('fieldscribe-models')
+  const kept = await store.match(REMOTE + p)
+  if (kept) return new Uint8Array(await kept.arrayBuffer())
+  const r = await fetch(REMOTE + p).catch(() => null)
+  if (!r?.ok) throw new Error('Connect to the internet once so the speech model can download (150 MB). Typing works meanwhile.')
+  const b = await r.arrayBuffer()
+  if (hex(await crypto.subtle.digest('SHA-256', b)) !== MODEL_SHA[p]) throw new Error('the download was damaged. Open the app again to retry.')
+  await store.put(REMOTE + p, new Response(b.slice(0)))
+  return new Uint8Array(b)
+}
+
+async function session(parts, note, load = get) {
   const bufs = []
   let done = 0
-  for (const p of parts) { bufs.push(await get(p)); say(note, ++done / parts.length) }
+  for (const p of parts) { bufs.push(await load(p)); say(note, ++done / parts.length) }
   let all = bufs[0]
   if (bufs.length > 1) {
     all = new Uint8Array(bufs.reduce((a, b) => a + b.length, 0))
@@ -27,7 +45,7 @@ async function session(parts, note) {
   }
   return ort.InferenceSession.create(all, { executionProviders: ['wasm'], graphOptimizationLevel: 'all' })
 }
-const speech = () => medasr ||= session(MODEL_PARTS.map(p => new URL('./models/' + p, import.meta.url)), 'speech').then(s => { postMessage({ t: 'speech' }); return s }).catch(e => { medasr = null; throw e })
+const speech = () => medasr ||= session(MODEL_PARTS, 'speech', part).then(s => { postMessage({ t: 'speech' }); return s }).catch(e => { medasr = null; throw e })
 const filter = () => gtcrn ||= session([new URL('./models/gtcrn_simple.onnx', import.meta.url)], 'filter').catch(e => { gtcrn = null; throw e })
 
 self.runMedasr = async (x, T) => {
